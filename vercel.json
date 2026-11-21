@@ -1,0 +1,21 @@
+{
+  "headers": [
+    {
+      "source": "/version.json",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store, no-cache, must-revalidate, proxy-revalidate" },
+        { "key": "Access-Control-Allow-Origin", "value": "*" }
+      ]
+    },
+    {
+      "source": "/vizo.js",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=60, stale-while-revalidate=300" },
+        { "key": "Access-Control-Allow-Origin", "value": "*" }
+      ]
+    }
+  ],
+  "rewrites": [
+    { "source": "/((?!vizo\\.js|version\\.json|manifest\\.json|favicon\\.png|apple-touch-icon\\.png|icon.*\\.png|logo-.*\\.png|splash-logo\\.png|ocr/|vision/|assets/).*)", "destination": "/index.html" }
+  ]
+}

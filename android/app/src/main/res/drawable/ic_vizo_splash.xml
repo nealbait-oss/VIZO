@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="192dp"
+    android:height="192dp"
+    android:viewportWidth="192"
+    android:viewportHeight="192">
+
+    <!-- Isotipo cuadrado centrado dentro de zona segura para SplashScreen -->
+    <group
+        android:scaleX="0.65"
+        android:scaleY="0.65"
+        android:translateX="54.4"
+        android:translateY="54.4">
+
+        <!-- Esquinas de escáner -->
+        <path
+            android:fillColor="@android:color/transparent"
+            android:pathData="M12,40 L12,20 C12,15.5817 15.5817,12 20,12 L40,12"
+            android:strokeColor="#10B981"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="9" />
+        <path
+            android:fillColor="@android:color/transparent"
+            android:pathData="M88,12 L108,12 C112.418,12 116,15.5817 116,20 L116,40"
+            android:strokeColor="#10B981"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="9" />
+        <path
+            android:fillColor="@android:color/transparent"
+            android:pathData="M116,88 L116,108 C116,112.418 112.418,116 108,116 L88,116"
+            android:strokeColor="#10B981"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="9" />
+        <path
+            android:fillColor="@android:color/transparent"
+            android:pathData="M40,116 L20,116 C15.5817,116 12,112.418 12,108 L12,88"
+            android:strokeColor="#10B981"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="9" />
+
+        <!-- Cubo isométrico central -->
+        <path
+            android:fillColor="#13C27B"
+            android:pathData="M64,28 L95,45 L64,62 L33,45 Z" />
+        <path
+            android:fillColor="#10B981"
+            android:pathData="M31,49 L61,66 L61,100 L31,83 Z" />
+        <path
+            android:fillColor="#059669"
+            android:pathData="M97,49 L67,66 L67,100 L97,83 Z" />
+    </group>
+</vector>

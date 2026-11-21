@@ -1,0 +1,25 @@
+{
+  "appId": "com.vizo.logistics",
+  "appName": "VIZO",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 250,
+      "launchAutoHide": true,
+      "backgroundColor": "#050505",
+      "androidScaleType": "CENTER_INSIDE",
+      "showSpinner": false
+    },
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_vizo",
+      "iconColor": "#10B981"
+    },
+    "PushNotifications": {
+      "presentationOptions": []
+    }
+  }
+}

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="128"
+    android:viewportHeight="128">
+
+    <!-- Esquinas de escáner VIZO -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M12,40 L12,20 C12,15.58 15.58,12 20,12 L40,12"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M88,12 L108,12 C112.42,12 116,15.58 116,20 L116,40"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M116,88 L116,108 C116,112.42 112.42,116 108,116 L88,116"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M40,116 L20,116 C15.58,116 12,112.42 12,108 L12,88"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+
+    <!-- Cubo isométrico central VIZO -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M64,28 L95,45 L64,62 L33,45 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,49 L61,66 L61,100 L31,83 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M97,49 L67,66 L67,100 L97,83 Z" />
+</vector>

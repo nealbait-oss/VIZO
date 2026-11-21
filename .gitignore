@@ -1,0 +1,28 @@
+# Variables de entorno y secretos
+.env*
+!.env.example
+
+# Dependencias y compilaciones web
+node_modules/
+dist/
+.vercel
+.DS_Store
+*.log
+
+# Compilaciones, caché y archivos locales/sensibles de Android
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/google-services.json
+android/app/src/main/assets/public/
+android/capacitor-cordova-android-plugins/build/
+
+# Firmas, certificados y paquetes compilados
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Caché temporal de Supabase CLI
+supabase/.temp/
