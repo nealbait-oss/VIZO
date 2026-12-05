@@ -16,7 +16,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 
-const PUBLIC_REPO_URL = 'https://github.com/nealbait-oss/vizo-app';
+const PUBLIC_REPO_URL = 'https://github.com/nealbait-oss/VIZO';
 
 const VincularTab = React.memo(function VincularTab({
   activeSpace,
