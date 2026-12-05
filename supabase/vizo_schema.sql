@@ -26,9 +26,13 @@ create table if not exists public.vizo_space_members (
   space_id uuid not null references public.vizo_spaces(id) on delete cascade,
   user_id uuid not null references auth.users(id) on delete cascade,
   role text not null default 'operator',
+  notifications_enabled boolean not null default true,
   joined_at timestamptz not null default now(),
   unique (space_id, user_id)
 );
+
+alter table public.vizo_space_members
+  add column if not exists notifications_enabled boolean not null default true;
 
 create index if not exists idx_vizo_space_members_user_id
   on public.vizo_space_members (user_id);
@@ -78,9 +82,15 @@ create table if not exists public.vizo_space_orders (
   order_code text not null,
   customer_name text not null,
   customer_phone text default '',
+  delivery_method text default '',
   customer_address text default '',
+  customer_district text default '',
+  address_reference text default '',
   payment_method text default '',
   transaction_code text default '',
+  customer_notes text default '',
+  delivery_info jsonb not null default '{}'::jsonb,
+  metadata jsonb not null default '{}'::jsonb,
   items jsonb not null default '[]'::jsonb,
   total numeric(12,2) not null default 0,
   status text not null default 'Pendiente',
@@ -88,6 +98,14 @@ create table if not exists public.vizo_space_orders (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.vizo_space_orders
+  add column if not exists delivery_method text default '',
+  add column if not exists customer_district text default '',
+  add column if not exists address_reference text default '',
+  add column if not exists customer_notes text default '',
+  add column if not exists delivery_info jsonb not null default '{}'::jsonb,
+  add column if not exists metadata jsonb not null default '{}'::jsonb;
 
 create index if not exists idx_vizo_space_products_space_created
   on public.vizo_space_products (space_id, created_at desc);
@@ -184,11 +202,23 @@ declare
   v_order public.vizo_space_orders;
   v_order_code text;
 begin
-  select * into v_space
-  from public.vizo_spaces
-  where public_key = trim(p_public_key)
-     or upper(join_code) = upper(trim(p_public_key))
+  select s.* into v_space
+  from public.vizo_spaces s
+  where s.public_key = trim(p_public_key)
   limit 1;
+
+  if v_space.id is null then
+    select s.* into v_space
+    from public.vizo_spaces s
+    where upper(
+      coalesce(
+        to_jsonb(s)->>'warehouse_code',
+        to_jsonb(s)->>'join_code',
+        ''
+      )
+    ) = upper(trim(p_public_key))
+    limit 1;
+  end if;
 
   if v_space.id is null then
     return jsonb_build_object('ok', false, 'error', 'Invalid public_key');
@@ -228,9 +258,15 @@ begin
       order_code,
       customer_name,
       customer_phone,
+      delivery_method,
       customer_address,
+      customer_district,
+      address_reference,
       payment_method,
       transaction_code,
+      customer_notes,
+      delivery_info,
+      metadata,
       items,
       total,
       status,
@@ -240,10 +276,16 @@ begin
       v_space.id,
       v_order_code,
       coalesce(p_payload->>'customer_name', p_payload#>>'{customer,name}', 'Cliente'),
-      coalesce(p_payload->>'customer_phone', p_payload#>>'{customer,phone}', ''),
-      coalesce(p_payload->>'customer_address', p_payload#>>'{customer,delivery}', ''),
+      coalesce(p_payload->>'customer_phone', p_payload->>'phone', p_payload#>>'{customer,phone}', ''),
+      coalesce(p_payload->>'delivery_method', p_payload#>>'{delivery_info,method}', p_payload#>>'{metadata,delivery_method}', ''),
+      coalesce(p_payload->>'customer_address', p_payload#>>'{delivery_info,address}', p_payload#>>'{customer,delivery}', ''),
+      coalesce(p_payload->>'customer_district', p_payload#>>'{delivery_info,district}', p_payload#>>'{metadata,district}', ''),
+      coalesce(p_payload->>'address_reference', p_payload#>>'{delivery_info,reference}', p_payload#>>'{metadata,reference}', ''),
       coalesce(p_payload->>'payment_method', ''),
       coalesce(p_payload->>'transaction_code', ''),
+      coalesce(p_payload->>'customer_notes', p_payload->>'notes', p_payload#>>'{metadata,notes}', ''),
+      coalesce(p_payload->'delivery_info', '{}'::jsonb),
+      coalesce(p_payload->'metadata', '{}'::jsonb),
       coalesce(p_payload->'items', '[]'::jsonb),
       coalesce((p_payload->>'total')::numeric, 0),
       'Pendiente',
@@ -283,6 +325,8 @@ begin
   return jsonb_build_object('ok', false, 'error', 'Unknown action');
 end;
 $$;
+
+grant execute on function public.vizo_public_gateway(text, text, jsonb) to anon, authenticated;
 
 -- =============================================================================
 -- RPC 4: adjust_product_stock
@@ -569,10 +613,14 @@ create table if not exists public.vizo_device_tokens (
   token text not null,
   platform text not null default 'android',
   device_name text default '',
+  notifications_enabled boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (space_id, token)
 );
+
+alter table public.vizo_device_tokens
+  add column if not exists notifications_enabled boolean not null default true;
 
 create index if not exists idx_vizo_device_tokens_space_id
   on public.vizo_device_tokens (space_id);
@@ -664,7 +712,7 @@ begin
 
   delete from public.vizo_device_tokens
   where token = v_clean_token
-    and (user_id <> v_uid or space_id <> p_space_id);
+    and user_id <> v_uid;
 
   insert into public.vizo_device_tokens (
     space_id,
@@ -672,6 +720,7 @@ begin
     token,
     platform,
     device_name,
+    notifications_enabled,
     updated_at
   )
   values (
@@ -680,15 +729,85 @@ begin
     v_clean_token,
     coalesce(nullif(trim(p_platform), ''), 'android'),
     coalesce(trim(p_device_name), ''),
+    true,
     now()
   )
   on conflict (space_id, token) do update
     set user_id = excluded.user_id,
         platform = excluded.platform,
         device_name = excluded.device_name,
+        notifications_enabled = coalesce(vizo_device_tokens.notifications_enabled, true),
         updated_at = now();
 
   return jsonb_build_object('ok', true, 'space_id', p_space_id);
+end;
+$$;
+
+drop function if exists public.set_space_notification_preference(uuid, boolean, text);
+create or replace function public.set_space_notification_preference(
+  p_space_id uuid,
+  p_enabled boolean,
+  p_token text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_clean_token text := trim(coalesce(p_token, ''));
+  v_enabled boolean := coalesce(p_enabled, true);
+begin
+  if v_uid is null then
+    raise exception 'No autenticado';
+  end if;
+
+  if p_space_id is null then
+    return jsonb_build_object('ok', false, 'error', 'space_id requerido');
+  end if;
+
+  if not exists (
+    select 1 from public.vizo_spaces s
+    where s.id = p_space_id
+      and (
+        s.owner_id = v_uid
+        or exists (
+          select 1 from public.vizo_space_members m
+          where m.space_id = p_space_id and m.user_id = v_uid
+        )
+      )
+  ) then
+    raise exception 'Sin permisos sobre este espacio';
+  end if;
+
+  insert into public.vizo_space_members (space_id, user_id, role, notifications_enabled)
+  values (p_space_id, v_uid, 'owner', v_enabled)
+  on conflict (space_id, user_id) do update
+    set notifications_enabled = v_enabled;
+
+  update public.vizo_device_tokens
+  set notifications_enabled = v_enabled,
+      updated_at = now()
+  where space_id = p_space_id
+    and user_id = v_uid;
+
+  if v_clean_token <> '' then
+    insert into public.vizo_device_tokens (
+      space_id,
+      user_id,
+      token,
+      platform,
+      notifications_enabled,
+      updated_at
+    )
+    values (p_space_id, v_uid, v_clean_token, 'android', v_enabled, now())
+    on conflict (space_id, token) do update
+      set user_id = v_uid,
+          notifications_enabled = v_enabled,
+          updated_at = now();
+  end if;
+
+  return jsonb_build_object('ok', true, 'space_id', p_space_id, 'notifications_enabled', v_enabled);
 end;
 $$;
 
@@ -717,4 +836,67 @@ end;
 $$;
 
 grant execute on function public.upsert_vizo_device_token(uuid, text, text, text) to authenticated;
+grant execute on function public.set_space_notification_preference(uuid, boolean, text) to authenticated;
 grant execute on function public.remove_vizo_device_token(text) to authenticated;
+
+-- =============================================================================
+-- 6. Límite máximo de 3 almacenes por usuario (creados o unidos)
+-- =============================================================================
+create or replace function public.enforce_max_spaces_per_user()
+returns trigger
+language plpgsql
+security definer
+as $$
+declare
+  v_target_uid uuid;
+  v_target_space_id uuid;
+  v_distinct_spaces integer := 0;
+  v_max_spaces constant integer := 3;
+begin
+  if tg_table_name = 'vizo_spaces' then
+    v_target_uid := new.owner_id;
+    v_target_space_id := new.id;
+  elsif tg_table_name = 'vizo_space_members' then
+    v_target_uid := new.user_id;
+    v_target_space_id := new.space_id;
+  else
+    return new;
+  end if;
+
+  if v_target_uid is null then
+    return new;
+  end if;
+
+  select count(*) into v_distinct_spaces
+  from (
+    select m.space_id as sid
+    from public.vizo_space_members m
+    where m.user_id = v_target_uid
+      and (v_target_space_id is null or m.space_id <> v_target_space_id)
+    union
+    select s.id as sid
+    from public.vizo_spaces s
+    where s.owner_id = v_target_uid
+      and (v_target_space_id is null or s.id <> v_target_space_id)
+  ) existing_spaces;
+
+  if v_distinct_spaces >= v_max_spaces then
+    raise exception 'Has alcanzado el límite máximo de % almacenes por usuario.', v_max_spaces
+      using errcode = 'P0001';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_vizo_spaces_max_per_user on public.vizo_spaces;
+create trigger trg_vizo_spaces_max_per_user
+  before insert on public.vizo_spaces
+  for each row
+  execute function public.enforce_max_spaces_per_user();
+
+drop trigger if exists trg_vizo_space_members_max_per_user on public.vizo_space_members;
+create trigger trg_vizo_space_members_max_per_user
+  before insert on public.vizo_space_members
+  for each row
+  execute function public.enforce_max_spaces_per_user();

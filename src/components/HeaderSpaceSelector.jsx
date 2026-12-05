@@ -1,5 +1,15 @@
 import React, { useState } from 'react';
-import { ChevronDown, Check, Plus, Users, LogOut, X } from 'lucide-react';
+import {
+  ChevronDown,
+  Check,
+  Plus,
+  Users,
+  LogOut,
+  X,
+  Settings,
+  CloudOff,
+  BellOff,
+} from 'lucide-react';
 import VizoLogo from './VizoLogo';
 
 export default function HeaderSpaceSelector({
@@ -12,6 +22,12 @@ export default function HeaderSpaceSelector({
   updateAvailable = false,
   isUpdating = false,
   onApplyUpdate,
+  pendingOfflineCount = 0,
+  onSyncOfflineNow,
+  onOpenVincular,
+  isVincularActive = false,
+  spaceNotifPrefs = {},
+  maxSpaces = 3,
 }) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [modalMode, setModalMode] = useState(null); // 'create' | 'join' | null
@@ -19,6 +35,7 @@ export default function HeaderSpaceSelector({
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const isAtSpaceLimit = spaces.length >= maxSpaces;
 
   const openCreateModal = () => {
     setSheetOpen(false);
@@ -107,27 +124,66 @@ export default function HeaderSpaceSelector({
             </div>
           </button>
 
-          {/* Derecha: Actualización disponible si existe */}
-          <div className="flex items-center shrink-0">
+          {/* Derecha: Pendientes offline, actualización y acceso a Tienda / Equipo */}
+          <div className="flex items-center gap-2 shrink-0">
+            {pendingOfflineCount > 0 && (
+              <button
+                type="button"
+                onClick={onSyncOfflineNow}
+                aria-label="Sincronizar cambios offline"
+                className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-2xl bg-amber-500/15 border border-amber-400/35 text-amber-300 text-xs font-mono font-bold transition active:scale-95"
+              >
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                <span>{pendingOfflineCount}</span>
+              </button>
+            )}
+
             {updateAvailable && (
               <button
                 type="button"
                 onClick={onApplyUpdate}
                 disabled={isUpdating}
-                className="min-h-[44px] px-3.5 py-2 rounded-full bg-[#10B981]/15 border border-[#10B981]/30 hover:bg-[#10B981]/25 text-[#13C27B] text-xs font-semibold transition active:scale-95"
+                className="min-h-[44px] px-3 py-2 rounded-2xl bg-[#10B981]/15 border border-[#10B981]/30 hover:bg-[#10B981]/25 text-[#13C27B] text-xs font-semibold transition active:scale-95"
               >
-                {isUpdating ? 'Actualizando...' : 'Actualizar app'}
+                {isUpdating ? 'Actualizando...' : 'Actualizar'}
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onOpenVincular}
+              aria-label="Configuración y tienda"
+              className={`w-11 h-11 rounded-2xl border flex items-center justify-center transition active:scale-95 ${
+                isVincularActive
+                  ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]'
+                  : 'bg-[#121215] border-white/[0.08] text-zinc-300 hover:text-white'
+              }`}
+            >
+              <Settings className="w-5 h-5" />
+            </button>
           </div>
         </div>
 
         {/* Selector desplegable limpio de negocios */}
         {sheetOpen && (
           <div className="mt-3 p-3 rounded-3xl bg-[#121215] border border-white/[0.08] shadow-2xl space-y-2 animate-sheet-up">
+            <div className="flex items-center justify-between px-2 pt-0.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#8E8E93]">
+                Tus almacenes
+              </span>
+              <span
+                className={`font-mono text-[11px] font-semibold ${
+                  isAtSpaceLimit ? 'text-amber-300' : 'text-[#13C27B]'
+                }`}
+              >
+                {spaces.length}/{maxSpaces}
+              </span>
+            </div>
+
             <div className="max-h-52 overflow-y-auto space-y-1">
               {spaces.map((space) => {
                 const isSelected = activeSpace?.id === space.id;
+                const isMuted = spaceNotifPrefs?.[space.id] === false;
                 return (
                   <button
                     key={space.id}
@@ -152,9 +208,17 @@ export default function HeaderSpaceSelector({
                         </span>
                       )}
                     </div>
-                    {isSelected && (
-                      <Check className="w-4 h-4 text-[#10B981] shrink-0" />
-                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isMuted && (
+                        <BellOff
+                          aria-label="Notificaciones desactivadas"
+                          className="w-3.5 h-3.5 text-[#8E8E93]/75"
+                        />
+                      )}
+                      {isSelected && (
+                        <Check className="w-4 h-4 text-[#10B981]" />
+                      )}
+                    </div>
                   </button>
                 );
               })}
@@ -163,21 +227,29 @@ export default function HeaderSpaceSelector({
             <div className="pt-1.5 grid grid-cols-2 gap-2">
               <button
                 type="button"
+                disabled={isAtSpaceLimit}
                 onClick={openCreateModal}
-                className="min-h-[44px] flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] hover:border-white/[0.12] text-white text-xs font-medium transition active:scale-[0.98]"
+                className="min-h-[44px] flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] hover:border-white/[0.12] text-white text-xs font-medium transition active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Plus className="w-3.5 h-3.5 text-[#10B981]" />
                 <span>Nuevo almacén</span>
               </button>
               <button
                 type="button"
+                disabled={isAtSpaceLimit}
                 onClick={openJoinModal}
-                className="min-h-[44px] flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] hover:border-white/[0.12] text-white text-xs font-medium transition active:scale-[0.98]"
+                className="min-h-[44px] flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] hover:border-white/[0.12] text-white text-xs font-medium transition active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Users className="w-3.5 h-3.5 text-[#10B981]" />
                 <span>Unirse con código</span>
               </button>
             </div>
+
+            {isAtSpaceLimit && (
+              <p className="text-[11px] text-amber-300/90 text-center px-2 pt-0.5">
+                Límite alcanzado: máximo {maxSpaces} almacenes por usuario.
+              </p>
+            )}
 
             <button
               type="button"

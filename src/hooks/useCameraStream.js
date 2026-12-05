@@ -39,7 +39,7 @@ function classifyCameraError(err) {
 
 /**
  * Hook unificado para administrar el ciclo de vida de la cámara trasera en Web y Capacitor Android:
- * - Solicita 1280x720 (720p) a 60 FPS ideales con respaldo automático si el sensor limita el frameRate.
+ * - Solicita 960x540 a 60 FPS ideales con respaldo automático si el sensor limita el frameRate.
  * - Expone control nativo de linterna (`torch`) cuando el hardware lo soporta.
  * - Libera tracks y limpia `videoRef.current.srcObject = null` en desmontaje, `visibilitychange` y `appStateChange`.
  * - Cancela streams resueltos fuera de tiempo si la pestaña se cerró mientras abría.
@@ -47,8 +47,8 @@ function classifyCameraError(err) {
 export function useCameraStream({
   videoRef,
   enabled = true,
-  idealWidth = 1280,
-  idealHeight = 720,
+  idealWidth = 960,
+  idealHeight = 540,
   idealFrameRate = 60,
   maxFrameRate = 60,
 } = {}) {

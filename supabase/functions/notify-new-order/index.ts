@@ -155,30 +155,52 @@ Deno.serve(async (req: Request) => {
       auth: { persistSession: false },
     });
 
-    const [{ data: tokenRows, error: tokenErr }, { data: spaceRow }] =
-      await Promise.all([
-        adminClient
-          .from('vizo_device_tokens')
-          .select('token')
-          .eq('space_id', record.space_id),
-        adminClient
-          .from('vizo_spaces')
-          .select('name')
-          .eq('id', record.space_id)
-          .maybeSingle(),
-      ]);
+    const [
+      { data: tokenRows, error: tokenErr },
+      { data: memberRows },
+      { data: spaceRow },
+    ] = await Promise.all([
+      adminClient
+        .from('vizo_device_tokens')
+        .select('*')
+        .eq('space_id', record.space_id),
+      adminClient
+        .from('vizo_space_members')
+        .select('*')
+        .eq('space_id', record.space_id),
+      adminClient
+        .from('vizo_spaces')
+        .select('name')
+        .eq('id', record.space_id)
+        .maybeSingle(),
+    ]);
 
     if (tokenErr) {
       throw new Error(tokenErr.message);
     }
 
+    const mutedUserIds = new Set(
+      (memberRows || [])
+        .filter((m) => m && m.notifications_enabled === false && m.user_id)
+        .map((m) => String(m.user_id))
+    );
+
     const tokens = Array.from(
-      new Set((tokenRows || []).map((r) => r.token).filter(Boolean))
+      new Set(
+        (tokenRows || [])
+          .filter((r) => {
+            if (!r?.token) return false;
+            if (r.notifications_enabled === false) return false;
+            if (r.user_id && mutedUserIds.has(String(r.user_id))) return false;
+            return true;
+          })
+          .map((r) => r.token)
+      )
     );
 
     if (tokens.length === 0) {
       return new Response(
-        JSON.stringify({ ok: true, sent: 0, reason: 'no_registered_tokens' }),
+        JSON.stringify({ ok: true, sent: 0, reason: 'no_enabled_tokens' }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
     }

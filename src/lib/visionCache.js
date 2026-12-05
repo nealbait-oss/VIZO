@@ -1,3 +1,5 @@
+import { normalizeBarcodeValue } from './barcodeScanner.js';
+
 export const MAX_REFERENCE_ANGLES = 4;
 export const MAX_LIGHT_VARIANTS_PER_ANGLE = 2;
 export const MAX_BASE_EMBEDDINGS =
@@ -179,10 +181,50 @@ export function computeOcrMatchBonus(liveOcrTokens = [], product) {
 }
 
 /**
+ * Producto punto rápido entre vectores L2-normalizados (`Float32Array` o array-like).
+ * Sin asignaciones, sin `Number()` ni `Math.sqrt`. Devuelve valor acotado en [0..1].
+ */
+export function dotProductFloat32(vecA, vecB) {
+  if (!vecA || !vecB) return 0;
+  const len = vecA.length;
+  if (len === 0 || len !== vecB.length) return 0;
+  let dot = 0;
+  for (let i = 0; i < len; i += 1) {
+    dot += vecA[i] * vecB[i];
+  }
+  if (dot <= 0) return 0;
+  if (dot >= 1) return 1;
+  return dot;
+}
+
+/**
+ * Convierte cualquier vector numérico (Array o TypedArray) a un `Float32Array` L2-normalizado.
+ */
+export function toNormalizedFloat32Array(vec) {
+  if (!vec || typeof vec.length !== 'number' || vec.length === 0) return null;
+  const len = vec.length;
+  const out = new Float32Array(len);
+  let sumSq = 0;
+  for (let i = 0; i < len; i += 1) {
+    const v = vec[i] || 0;
+    out[i] = v;
+    sumSq += v * v;
+  }
+  if (sumSq <= 1e-12) return null;
+  if (Math.abs(sumSq - 1) > 1e-3) {
+    const inv = 1 / Math.sqrt(sumSq);
+    for (let i = 0; i < len; i += 1) {
+      out[i] *= inv;
+    }
+  }
+  return out;
+}
+
+/**
  * Normaliza L2 un vector numérico con aritmética directa (sin strings intermedios).
  */
 export function l2Normalize(vec) {
-  if (!Array.isArray(vec) || vec.length === 0) return [];
+  if (!vec || typeof vec.length !== 'number' || vec.length === 0) return [];
   let sumSq = 0;
   const len = vec.length;
   for (let i = 0; i < len; i++) {
@@ -204,8 +246,10 @@ export function l2Normalize(vec) {
  */
 export function cosineSimilarity(vecA, vecB) {
   if (
-    !Array.isArray(vecA) ||
-    !Array.isArray(vecB) ||
+    !vecA ||
+    !vecB ||
+    typeof vecA.length !== 'number' ||
+    typeof vecB.length !== 'number' ||
     vecA.length === 0 ||
     vecA.length !== vecB.length
   ) {
@@ -215,8 +259,8 @@ export function cosineSimilarity(vecA, vecB) {
   let normA = 0;
   let normB = 0;
   for (let i = 0; i < vecA.length; i++) {
-    const a = Number(vecA[i]) || 0;
-    const b = Number(vecB[i]) || 0;
+    const a = vecA[i] || 0;
+    const b = vecB[i] || 0;
     dot += a * b;
     normA += a * a;
     normB += b * b;
@@ -235,26 +279,73 @@ function getVectorFingerprint(vec) {
 }
 
 /**
- * Caché local de respaldo para embeddings de productos (hasta 8 vectores: 4 base + 4 adaptativos).
+ * Caché local en RAM + respaldo persistente con escritura debounced (300 ms) en localStorage
+ * para evitar bloquear el hilo principal durante escaneos continuos.
  */
-export function readEmbeddingsCacheMap() {
+const EMBEDDINGS_FLUSH_DEBOUNCE_MS = 300;
+let memoryEmbeddingsCache = null;
+let flushTimerId = null;
+let embeddingsCacheRevision = 0;
+let lastCompiledProductsRef = null;
+let lastCompiledRevision = -1;
+let lastCompiledIndex = null;
+
+function flushEmbeddingsCacheToStorage() {
+  if (flushTimerId) {
+    clearTimeout(flushTimerId);
+    flushTimerId = null;
+  }
+  if (!memoryEmbeddingsCache) return;
   try {
-    if (typeof localStorage === 'undefined') return {};
-    const raw = localStorage.getItem(LOCAL_EMBEDDINGS_CACHE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      LOCAL_EMBEDDINGS_CACHE_KEY,
+      JSON.stringify(memoryEmbeddingsCache)
+    );
   } catch {
-    return {};
+    // Ignorar si almacenamiento lleno
   }
 }
 
-function writeEmbeddingsCacheMap(map) {
+function scheduleEmbeddingsCacheFlush() {
+  if (flushTimerId) {
+    clearTimeout(flushTimerId);
+  }
+  flushTimerId = setTimeout(() => {
+    flushTimerId = null;
+    flushEmbeddingsCacheToStorage();
+  }, EMBEDDINGS_FLUSH_DEBOUNCE_MS);
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', flushEmbeddingsCacheToStorage);
+}
+
+export function flushEmbeddingsCacheNow() {
+  flushEmbeddingsCacheToStorage();
+}
+
+export function readEmbeddingsCacheMap() {
+  if (memoryEmbeddingsCache !== null) {
+    return memoryEmbeddingsCache;
+  }
   try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(LOCAL_EMBEDDINGS_CACHE_KEY, JSON.stringify(map));
+    if (typeof localStorage === 'undefined') {
+      memoryEmbeddingsCache = {};
+      return memoryEmbeddingsCache;
+    }
+    const raw = localStorage.getItem(LOCAL_EMBEDDINGS_CACHE_KEY);
+    if (!raw) {
+      memoryEmbeddingsCache = {};
+      return memoryEmbeddingsCache;
+    }
+    const parsed = JSON.parse(raw);
+    memoryEmbeddingsCache =
+      parsed && typeof parsed === 'object' ? parsed : {};
+    return memoryEmbeddingsCache;
   } catch {
-    // Ignorar si almacenamiento lleno
+    memoryEmbeddingsCache = {};
+    return memoryEmbeddingsCache;
   }
 }
 
@@ -275,17 +366,19 @@ export function saveCachedProductEmbeddings(productId, embeddings = []) {
   if (cleaned.length === 0) {
     if (Object.prototype.hasOwnProperty.call(map, productId)) {
       delete map[productId];
-      writeEmbeddingsCacheMap(map);
+      embeddingsCacheRevision += 1;
+      scheduleEmbeddingsCacheFlush();
     }
     return;
   }
 
   map[productId] = cleaned;
-  writeEmbeddingsCacheMap(map);
+  embeddingsCacheRevision += 1;
+  scheduleEmbeddingsCacheFlush();
 }
 
 /**
- * Escritura por lotes O(N) en una sola operación de localStorage.
+ * Escritura por lotes O(N) en RAM + flush inmediato de respaldo en localStorage.
  */
 export function saveCachedProductEmbeddingsBatch(entries = []) {
   if (!Array.isArray(entries) || entries.length === 0) return;
@@ -307,7 +400,8 @@ export function saveCachedProductEmbeddingsBatch(entries = []) {
   }
 
   if (changed) {
-    writeEmbeddingsCacheMap(map);
+    embeddingsCacheRevision += 1;
+    flushEmbeddingsCacheToStorage();
   }
 }
 
@@ -327,7 +421,8 @@ export function removeCachedProductEmbeddings(productIds = []) {
     }
   }
   if (changed) {
-    writeEmbeddingsCacheMap(map);
+    embeddingsCacheRevision += 1;
+    flushEmbeddingsCacheToStorage();
   }
 }
 
@@ -362,6 +457,13 @@ export function pruneSpaceCachedProductEmbeddings(
 }
 
 export function clearAllCachedProductEmbeddings() {
+  if (flushTimerId) {
+    clearTimeout(flushTimerId);
+    flushTimerId = null;
+  }
+  memoryEmbeddingsCache = {};
+  embeddingsCacheRevision += 1;
+  lastCompiledIndex = null;
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.removeItem(LOCAL_EMBEDDINGS_CACHE_KEY);
@@ -569,7 +671,8 @@ export function partitionProductEmbeddings(product) {
 export function reinforceProductFromScan(product, scanEmbedding) {
   if (
     !product?.id ||
-    !Array.isArray(scanEmbedding) ||
+    !scanEmbedding ||
+    typeof scanEmbedding.length !== 'number' ||
     scanEmbedding.length === 0
   ) {
     return { changed: false, productPatch: null, mergedVectors: [] };
@@ -669,4 +772,65 @@ export function reinforceProductFromScan(product, scanEmbedding) {
     mergedVectors: nextEmbeddings,
     maxSimilarity: maxSim,
   };
+}
+
+/**
+ * Compila e indexa el catálogo en RAM una única vez por versión de catálogo/embeddings:
+ * - `barcodeMap`: Map O(1) para lectura instantánea Nivel 1 (SKU / EAN / QR).
+ * - `entries`: listas planas de `Float32Array` ya normalizados para `dotProductFloat32` + `ocrTokenSet`.
+ */
+export function buildCatalogVisionIndex(products = []) {
+  if (
+    lastCompiledIndex &&
+    lastCompiledProductsRef === products &&
+    lastCompiledRevision === embeddingsCacheRevision
+  ) {
+    return lastCompiledIndex;
+  }
+
+  const barcodeMap = new Map();
+  const entries = [];
+  const list = Array.isArray(products) ? products : [];
+
+  for (const product of list) {
+    if (!product || !product.id) continue;
+
+    const normalizedSku = normalizeBarcodeValue(product.sku);
+    if (normalizedSku.length >= 2 && !barcodeMap.has(normalizedSku)) {
+      barcodeMap.set(normalizedSku, product);
+    }
+
+    const rawRefVectors = getProductReferenceEmbeddings(product);
+    const refVectors = [];
+    for (const vec of rawRefVectors) {
+      const f32 = toNormalizedFloat32Array(vec);
+      if (f32) refVectors.push(f32);
+    }
+
+    const rawStructVectors = getProductStructuralVectors(product);
+    const structVectors = [];
+    for (const sVec of rawStructVectors) {
+      const f32 = toNormalizedFloat32Array(sVec);
+      if (f32) structVectors.push(f32);
+    }
+
+    if (refVectors.length > 0 || structVectors.length > 0) {
+      const keywords = getProductOcrKeywords(product);
+      entries.push({
+        product,
+        refVectors,
+        structVectors,
+        ocrTokenSet: new Set(keywords),
+      });
+    }
+  }
+
+  lastCompiledProductsRef = products;
+  lastCompiledRevision = embeddingsCacheRevision;
+  lastCompiledIndex = {
+    barcodeMap,
+    entries,
+  };
+
+  return lastCompiledIndex;
 }

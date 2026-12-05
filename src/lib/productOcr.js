@@ -16,7 +16,8 @@ export {
   computeOcrMatchBonus,
 };
 
-const OCR_MAX_SIDE = 760;
+const OCR_MAX_SIDE = 384;
+const OCR_CENTER_ROI_RATIO = 0.68;
 
 let ocrWorkerInstance = null;
 let ocrWorkerPromise = null;
@@ -109,16 +110,20 @@ function prepareOcrImageData(sourceEl) {
     sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height || 0;
   if (sw < 16 || sh < 16) return null;
 
-  const scale = Math.min(2, OCR_MAX_SIDE / Math.max(sw, sh));
-  const dw = Math.max(32, Math.round(sw * scale));
-  const dh = Math.max(32, Math.round(sh * scale));
+  const roiSide = Math.max(16, Math.round(Math.min(sw, sh) * OCR_CENTER_ROI_RATIO));
+  const sx = Math.max(0, Math.round((sw - roiSide) * 0.5));
+  const sy = Math.max(0, Math.round((sh - roiSide) * 0.5));
+
+  const targetSide = Math.max(64, Math.min(OCR_MAX_SIDE, roiSide));
+  const dw = targetSide;
+  const dh = targetSide;
 
   ocrPrepCanvas = ensureCanvas(ocrPrepCanvas, dw, dh);
   const ctx = ocrPrepCanvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
 
   try {
-    ctx.drawImage(sourceEl, 0, 0, dw, dh);
+    ctx.drawImage(sourceEl, sx, sy, roiSide, roiSide, 0, 0, dw, dh);
     const imgData = ctx.getImageData(0, 0, dw, dh);
     const copy = new Uint8ClampedArray(imgData.data);
 

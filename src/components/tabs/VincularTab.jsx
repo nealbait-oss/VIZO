@@ -9,12 +9,23 @@ import {
   Trash2,
   AlertTriangle,
   X,
+  ArrowLeft,
+  Bell,
+  BellOff,
+  Code2,
+  ExternalLink,
 } from 'lucide-react';
+
+const PUBLIC_REPO_URL = 'https://github.com/nealbait-oss/vizo-app';
 
 const VincularTab = React.memo(function VincularTab({
   activeSpace,
+  spaces = [],
+  spaceNotifPrefs = {},
+  onToggleSpaceNotifications,
   onSaveAllowedDomain,
   onDeleteSpace,
+  onBack,
   showToast,
 }) {
   const [sharedTeam, setSharedTeam] = useState(false);
@@ -22,6 +33,7 @@ const VincularTab = React.memo(function VincularTab({
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedServerUrl, setCopiedServerUrl] = useState(false);
   const [copiedPublicKey, setCopiedPublicKey] = useState(false);
+  const [copiedRepoUrl, setCopiedRepoUrl] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [domainInput, setDomainInput] = useState(
     activeSpace?.allowed_domain || ''
@@ -36,15 +48,9 @@ const VincularTab = React.memo(function VincularTab({
     setDomainInput(activeSpace?.allowed_domain || '');
   }, [activeSpace?.id, activeSpace?.allowed_domain]);
 
-  // URL pública del servidor configurada por entorno (evita exponer localhost en APK)
+  // URL fija del servidor (nunca window.location.origin, para que el APK no muestre localhost)
   const origin = (
-    import.meta.env.VITE_PUBLIC_SITE_URL ||
-    import.meta.env.VITE_VIZO_PUBLIC_URL ||
-    (typeof window !== 'undefined' &&
-    window.location?.origin &&
-    !window.location.origin.includes('localhost')
-      ? window.location.origin
-      : 'https://tu-dominio.vercel.app')
+    import.meta.env.VITE_VIZO_PUBLIC_URL || 'https://vizoapp.vercel.app'
   ).replace(/\/+$/, '');
   const publicKey = activeSpace?.public_key || '';
   const joinCode = activeSpace?.join_code || '';
@@ -114,6 +120,13 @@ const VincularTab = React.memo(function VincularTab({
     setTimeout(() => setCopiedScript(false), 2200);
   };
 
+  const handleCopyRepoUrl = async () => {
+    await copyText(PUBLIC_REPO_URL);
+    setCopiedRepoUrl(true);
+    showToast?.('Enlace del repositorio copiado');
+    setTimeout(() => setCopiedRepoUrl(false), 2200);
+  };
+
   const handleDomainSubmit = async (e) => {
     e.preventDefault();
     if (!activeSpace) return;
@@ -127,9 +140,118 @@ const VincularTab = React.memo(function VincularTab({
   };
 
   const isStoreConnected = Boolean(activeSpace?.allowed_domain);
+  const warehouseList =
+    Array.isArray(spaces) && spaces.length > 0
+      ? spaces
+      : activeSpace?.id
+      ? [activeSpace]
+      : [];
 
   return (
     <div className="space-y-4 pb-8">
+      {onBack && (
+        <div className="flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={onBack}
+            className="min-h-[44px] inline-flex items-center gap-2 px-3.5 py-2 rounded-2xl bg-[#121215] border border-white/[0.08] text-xs font-semibold text-white active:scale-95 transition"
+          >
+            <ArrowLeft className="w-4 h-4 text-[#10B981]" />
+            <span>Volver</span>
+          </button>
+          <span className="text-xs font-semibold uppercase tracking-wider text-[#8E8E93]">
+            Configuración y Tienda
+          </span>
+        </div>
+      )}
+
+      {/* Tarjeta de Configuración: Notificaciones independientes por almacén */}
+      {warehouseList.length > 0 && (
+        <div className="bg-[#121215] border border-white/[0.08] rounded-3xl p-6 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] flex items-center justify-center text-[#10B981]">
+              <Bell className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Notificaciones por almacén
+              </h2>
+              <p className="text-xs text-[#8E8E93]">
+                Elige de qué sucursales recibir alertas sonoras y push al instante
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            {warehouseList.map((sp) => {
+              if (!sp?.id) return null;
+              const isEnabled = spaceNotifPrefs?.[sp.id] !== false;
+              const isCurrent = sp.id === activeSpace?.id;
+              return (
+                <div
+                  key={sp.id}
+                  className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.06]"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-sm font-semibold text-white truncate">
+                        {sp.name || 'Almacén'}
+                      </span>
+                      {isCurrent && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-[#10B981]/15 border border-[#10B981]/30 text-[10px] font-semibold text-[#13C27B] shrink-0">
+                          Actual
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-[#8E8E93]">
+                      {sp.join_code && (
+                        <span className="font-mono text-zinc-400">
+                          {sp.join_code}
+                        </span>
+                      )}
+                      {sp.join_code && <span>•</span>}
+                      <span className="inline-flex items-center gap-1">
+                        {isEnabled ? (
+                          <span className="text-[#13C27B]">Alertas activas</span>
+                        ) : (
+                          <>
+                            <BellOff className="w-3 h-3 text-[#8E8E93]" />
+                            <span>Silenciado</span>
+                          </>
+                        )}
+                      </span>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={isEnabled}
+                    aria-label={`Notificaciones de ${sp.name || 'almacén'}`}
+                    onClick={() =>
+                      onToggleSpaceNotifications?.(sp.id, !isEnabled)
+                    }
+                    className="shrink-0 min-h-[44px] inline-flex items-center pl-2"
+                  >
+                    <div
+                      className={`w-11 h-6 rounded-full p-0.5 transition-colors ${
+                        isEnabled ? 'bg-[#10B981]' : 'bg-zinc-700'
+                      }`}
+                    >
+                      <div
+                        className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                          isEnabled ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </div>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Tarjeta 1 — Tu equipo */}
       <div className="bg-[#121215] border border-white/[0.08] rounded-3xl p-6 space-y-4">
         <div className="flex items-center gap-3">
@@ -331,6 +453,63 @@ const VincularTab = React.memo(function VincularTab({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Tarjeta: Repositorio público para desarrolladores */}
+      <div className="bg-[#121215] border border-white/[0.08] rounded-3xl p-6 space-y-4">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-2xl bg-[#1A1A1E] border border-white/[0.06] flex items-center justify-center text-[#10B981]">
+            <Code2 className="w-5 h-5" />
+          </div>
+          <div className="min-w-0 flex-1">
+            <h2 className="text-base font-semibold text-white">
+              Repositorio público
+            </h2>
+            <p className="text-xs text-[#8E8E93]">
+              Guía, código fuente y conector vizo.js para desarrolladores web
+            </p>
+          </div>
+        </div>
+
+        <p className="text-xs leading-relaxed text-[#A1A1AA]">
+          Consulta la documentación y ejemplos listos para crear tiendas o páginas web y conectarlas en tiempo real con tu inventario y pedidos de VIZO.
+        </p>
+
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            readOnly
+            value={PUBLIC_REPO_URL}
+            className="flex-1 min-w-0 min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1A1A1E] border border-white/[0.06] font-mono text-xs text-white/90 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={handleCopyRepoUrl}
+            className="min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#1A1A1E] border border-white/[0.06] hover:border-white/[0.15] active:scale-95 text-xs font-medium text-white transition inline-flex items-center gap-1.5 shrink-0"
+          >
+            {copiedRepoUrl ? (
+              <>
+                <Check className="w-4 h-4 text-[#13C27B]" />
+                <span className="text-[#13C27B]">Copiado</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4 text-[#8E8E93]" />
+                <span>Copiar</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <a
+          href={PUBLIC_REPO_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="w-full min-h-[46px] flex items-center justify-center gap-2 py-3 px-4 rounded-2xl bg-[#1A1A1E] border border-white/[0.08] hover:border-[#10B981]/40 active:scale-[0.99] text-sm font-semibold text-white transition"
+        >
+          <ExternalLink className="w-4 h-4 text-[#10B981]" />
+          <span>Abrir repositorio en GitHub</span>
+        </a>
       </div>
 
       {/* Zona discreta de administración del espacio activo */}

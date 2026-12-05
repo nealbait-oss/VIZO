@@ -10,10 +10,14 @@ create table if not exists public.vizo_device_tokens (
   token text not null,
   platform text not null default 'android',
   device_name text default '',
+  notifications_enabled boolean not null default true,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   unique (space_id, token)
 );
+
+alter table public.vizo_device_tokens
+  add column if not exists notifications_enabled boolean not null default true;
 
 create index if not exists idx_vizo_device_tokens_space_id
   on public.vizo_device_tokens (space_id);
@@ -107,10 +111,10 @@ begin
     raise exception 'Sin permisos sobre este espacio';
   end if;
 
-  -- Evita tokens huérfanos si otro usuario o espacio previo usó el mismo dispositivo físico
+  -- Evita tokens huérfanos si otro usuario usó el mismo dispositivo físico (permite múltiples almacenes para el mismo usuario)
   delete from public.vizo_device_tokens
   where token = v_clean_token
-    and (user_id <> v_uid or space_id <> p_space_id);
+    and user_id <> v_uid;
 
   insert into public.vizo_device_tokens (
     space_id,
@@ -118,6 +122,7 @@ begin
     token,
     platform,
     device_name,
+    notifications_enabled,
     updated_at
   )
   values (
@@ -126,12 +131,14 @@ begin
     v_clean_token,
     coalesce(nullif(trim(p_platform), ''), 'android'),
     coalesce(trim(p_device_name), ''),
+    true,
     now()
   )
   on conflict (space_id, token) do update
     set user_id = excluded.user_id,
         platform = excluded.platform,
         device_name = excluded.device_name,
+        notifications_enabled = coalesce(vizo_device_tokens.notifications_enabled, true),
         updated_at = now();
 
   return jsonb_build_object('ok', true, 'space_id', p_space_id);
@@ -168,3 +175,68 @@ $$;
 
 grant execute on function public.upsert_vizo_device_token(uuid, text, text, text) to authenticated;
 grant execute on function public.remove_vizo_device_token(text) to authenticated;
+
+drop function if exists public.set_space_notification_preference(uuid, boolean, text);
+create or replace function public.set_space_notification_preference(
+  p_space_id uuid,
+  p_enabled boolean,
+  p_token text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_clean_token text := trim(coalesce(p_token, ''));
+  v_enabled boolean := coalesce(p_enabled, true);
+begin
+  if v_uid is null then
+    raise exception 'No autenticado';
+  end if;
+
+  if p_space_id is null then
+    return jsonb_build_object('ok', false, 'error', 'space_id requerido');
+  end if;
+
+  if not exists (
+    select 1 from public.vizo_spaces s
+    where s.id = p_space_id
+      and (
+        s.owner_id = v_uid
+        or exists (
+          select 1 from public.vizo_space_members m
+          where m.space_id = p_space_id and m.user_id = v_uid
+        )
+      )
+  ) then
+    raise exception 'Sin permisos sobre este espacio';
+  end if;
+
+  update public.vizo_device_tokens
+  set notifications_enabled = v_enabled,
+      updated_at = now()
+  where space_id = p_space_id
+    and user_id = v_uid;
+
+  if v_clean_token <> '' then
+    insert into public.vizo_device_tokens (
+      space_id,
+      user_id,
+      token,
+      platform,
+      notifications_enabled,
+      updated_at
+    )
+    values (p_space_id, v_uid, v_clean_token, 'android', v_enabled, now())
+    on conflict (space_id, token) do update
+      set user_id = v_uid,
+          notifications_enabled = v_enabled,
+          updated_at = now();
+  end if;
+
+  return jsonb_build_object('ok', true, 'space_id', p_space_id, 'notifications_enabled', v_enabled);
+end;
+$$;
+
+grant execute on function public.set_space_notification_preference(uuid, boolean, text) to authenticated;

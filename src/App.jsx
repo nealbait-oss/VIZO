@@ -9,10 +9,8 @@ import React, {
 } from 'react';
 import {
   ShoppingBag,
-  Camera,
-  Sparkles,
+  ScanLine,
   Package,
-  Link2,
   Check,
   X,
   Lock,
@@ -21,6 +19,17 @@ import { supabase } from './lib/supabaseClient';
 import { Capacitor } from '@capacitor/core';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import { triggerNewOrderAlert } from './lib/soundEffects';
+import {
+  isLikelyNetworkError,
+  readOfflineQueue,
+  enqueueOfflineMutation,
+  removeOfflineMutation,
+} from './lib/offlineQueue';
+import {
+  readActivityLog,
+  appendActivityEntry,
+  revertLastActivityForProduct,
+} from './lib/activityLog';
 import {
   setupOrderNotifications,
   notifyNewOrder,
@@ -36,8 +45,10 @@ import {
 import {
   requestStartupPermissions,
   requestCameraPermission,
+  requestNotificationPermission,
 } from './lib/appPermissions';
 import {
+  MAX_SPACES_PER_USER,
   fetchUserSpaces,
   createWarehouseSpace,
   joinWarehouseSpace,
@@ -61,6 +72,12 @@ import {
   writeCachedSpaceData,
   clearAllOfflineCaches,
   saveDevicePushToken,
+  syncSpacesPushTokens,
+  readCachedSpaceNotificationPrefs,
+  writeCachedSpaceNotificationPrefs,
+  isSpaceNotificationEnabled,
+  fetchSpaceNotificationPrefs,
+  setSpaceNotificationPreference,
   removeDevicePushToken,
 } from './services/vizoDataService';
 
@@ -77,14 +94,14 @@ const VincularTab = lazy(() => import('./components/tabs/VincularTab'));
 
 const ACTIVE_SPACE_ID_KEY = 'vizo_active_space_id_v1';
 const APP_UNLOCKED_STORAGE_KEY = 'vizo_app_unlocked';
-const VIZO_APP_KEY = (import.meta.env.VITE_VIZO_APP_KEY || '').trim();
+const VIZO_APP_KEY = (
+  import.meta.env.VITE_VIZO_APP_KEY || 'VIZO2026'
+).trim();
 
 const TABS = [
-  { id: 'despacho', label: 'Despacho', icon: ShoppingBag },
-  { id: 'escaner', label: 'Cámara', icon: Camera },
-  { id: 'aprender', label: 'Aprender', icon: Sparkles },
-  { id: 'almacen', label: 'Almacén', icon: Package },
-  { id: 'vincular', label: 'Conectar', icon: Link2 },
+  { id: 'escaner', label: 'Escáner', icon: ScanLine },
+  { id: 'almacen', label: 'Inventario', icon: Package },
+  { id: 'despacho', label: 'Pedidos', icon: ShoppingBag },
 ];
 
 function TabLoaderFallback() {
@@ -97,16 +114,14 @@ function TabLoaderFallback() {
 }
 
 /**
- * Verifica si la ejecución proviene de un entorno de App autorizado:
- * 0. Si VITE_VIZO_APP_KEY no está definida, el acceso web queda abierto por defecto.
+ * Verifica estrictamente si la ejecución proviene de un entorno de App autorizado:
  * 1. App Nativa (Capacitor)
  * 2. App Instalada (PWA Standalone)
  * 3. Dispositivo autorizado previamente en localStorage
- * 4. Desbloqueo único por parámetro ?key=<VITE_VIZO_APP_KEY> (limpiando la URL inmediatamente)
+ * 4. Desbloqueo único por parámetro ?key=VIZO2026 (limpiando la URL inmediatamente)
  */
 function checkInitialAppEnvironment() {
   if (typeof window === 'undefined') return false;
-  if (!VIZO_APP_KEY) return true;
 
   try {
     const url = new URL(window.location.href);
@@ -317,12 +332,25 @@ export default function App() {
   productsRef.current = products;
   ordersRef.current = orders;
   activeSpaceIdRef.current = activeSpace?.id || null;
-  const [activeTab, setActiveTab] = useState('despacho');
+  const [activeTab, setActiveTab] = useState('escaner');
+  const [pendingOfflineCount, setPendingOfflineCount] = useState(0);
+  const [activityEntries, setActivityEntries] = useState([]);
+  const [trainWizardState, setTrainWizardState] = useState({
+    product: null,
+    initialSku: '',
+    returnTab: 'escaner',
+  });
+  const offlineFlushInFlightRef = useRef(false);
+  const offlineFlushFnRef = useRef(null);
   const [toastMessage, setToastMessage] = useState('');
   const [permissionsState, setPermissionsState] = useState({
     notifications: 'prompt',
     camera: 'prompt',
   });
+  const [startupPermsSettled, setStartupPermsSettled] = useState(false);
+  const [spaceNotifPrefs, setSpaceNotifPrefs] = useState({});
+  const spaceNotifPrefsRef = useRef({});
+  spaceNotifPrefsRef.current = spaceNotifPrefs;
 
   // Modal de bienvenida cuando el usuario aún no tiene almacenes en Supabase
   const [onboardingModalOpen, setOnboardingModalOpen] = useState(false);
@@ -398,7 +426,14 @@ export default function App() {
 
   const hasPendingStockForProduct = useCallback((productId) => {
     if (!productId) return false;
+    const spaceId = activeSpaceIdRef.current;
+    const queuedOffline = spaceId
+      ? readOfflineQueue(spaceId).some(
+          (item) => item.type === 'stock_delta' && item.productId === productId
+        )
+      : false;
     return (
+      queuedOffline ||
       inFlightStockRef.current.has(productId) ||
       (pendingDeltaToSendRef.current.get(productId)?.deltaSum || 0) !== 0 ||
       (pendingOrderStockCountRef.current.get(productId) || 0) > 0
@@ -493,20 +528,27 @@ export default function App() {
     };
   }, [isAppEnvironment]);
 
-  // Solicitar permisos de Notificaciones y Cámara al entrar a la interfaz principal (tras SplashScreen)
+  // Solicitar permisos de Notificaciones y Cámara secuencialmente antes de abrir el stream de cámara
   useEffect(() => {
     if (!isAppEnvironment || booting) return undefined;
 
     let active = true;
     const timer = setTimeout(() => {
-      requestStartupPermissions().then((result) => {
-        if (!active || !result) return;
-        setPermissionsState({
-          notifications: result.notifications || 'prompt',
-          camera: result.camera || 'prompt',
+      requestStartupPermissions()
+        .then((result) => {
+          if (!active) return;
+          if (result) {
+            setPermissionsState({
+              notifications: result.notifications || 'prompt',
+              camera: result.camera || 'prompt',
+            });
+          }
+          setStartupPermsSettled(true);
+        })
+        .catch(() => {
+          if (active) setStartupPermsSettled(true);
         });
-      });
-    }, 180);
+    }, 150);
 
     return () => {
       active = false;
@@ -519,7 +561,15 @@ export default function App() {
     pushTokenRef.current = token;
     const spaceId = activeSpaceIdRef.current;
     const uid = userIdRef.current;
-    if (spaceId && uid) {
+    if (uid && Array.isArray(spaces) && spaces.length > 0) {
+      syncSpacesPushTokens({
+        spaces,
+        prefsMap: spaceNotifPrefsRef.current,
+        userId: uid,
+        token,
+        platform: Capacitor.getPlatform?.() || 'android',
+      });
+    } else if (spaceId && uid) {
       saveDevicePushToken({
         spaceId,
         userId: uid,
@@ -527,7 +577,7 @@ export default function App() {
         platform: Capacitor.getPlatform?.() || 'android',
       });
     }
-  }, []);
+  }, [spaces]);
 
   const handleOpenOrderTab = useCallback(({ tab } = {}) => {
     setActiveTab(tab || 'despacho');
@@ -535,6 +585,14 @@ export default function App() {
 
   const handleForegroundPushNotification = useCallback(
     ({ orderId, notification } = {}) => {
+      const orderSpaceId =
+        notification?.data?.space_id || activeSpaceIdRef.current;
+      if (
+        orderSpaceId &&
+        !isSpaceNotificationEnabled(spaceNotifPrefsRef.current, orderSpaceId)
+      ) {
+        return;
+      }
       if (!tryClaimOrderNotification(orderId)) return;
       const orderCode =
         notification?.data?.order_code || 'Nuevo pedido';
@@ -596,18 +654,57 @@ export default function App() {
     handleForegroundPushNotification,
   ]);
 
-  // Sincronizar token FCM al cambiar o cargar el almacén activo
+  // Sincronizar token FCM y preferencias para todos los almacenes vinculados del usuario
   useEffect(() => {
-    if (!isAppEnvironment || !user?.id || !activeSpace?.id) return;
+    if (!isAppEnvironment || !user?.id || !spacesLoaded) return;
     const token = pushTokenRef.current || getLatestPushToken();
     if (!token) return;
-    saveDevicePushToken({
-      spaceId: activeSpace.id,
+    syncSpacesPushTokens({
+      spaces,
+      prefsMap: spaceNotifPrefs,
       userId: user.id,
       token,
       platform: Capacitor.getPlatform?.() || 'android',
     });
-  }, [isAppEnvironment, user?.id, activeSpace?.id]);
+  }, [isAppEnvironment, user?.id, spacesLoaded, spaces, spaceNotifPrefs]);
+
+  const handleToggleSpaceNotifications = useCallback(
+    async (targetSpaceId, nextEnabled) => {
+      if (!targetSpaceId || !user?.id) return;
+      if (nextEnabled && permissionsState.notifications !== 'granted') {
+        const perm = await requestNotificationPermission().catch(() => 'prompt');
+        setPermissionsState((prev) => ({
+          ...prev,
+          notifications: perm || prev.notifications,
+        }));
+      }
+
+      const nextMap = {
+        ...spaceNotifPrefsRef.current,
+        [targetSpaceId]: Boolean(nextEnabled),
+      };
+      setSpaceNotifPrefs(nextMap);
+      writeCachedSpaceNotificationPrefs(user.id, nextMap);
+
+      const token = pushTokenRef.current || getLatestPushToken() || '';
+      await setSpaceNotificationPreference({
+        spaceId: targetSpaceId,
+        userId: user.id,
+        enabled: Boolean(nextEnabled),
+        token,
+        platform: Capacitor.getPlatform?.() || 'android',
+      });
+
+      const sp = spaces.find((s) => s.id === targetSpaceId);
+      const spName = sp?.name || 'almacén';
+      showToast(
+        nextEnabled
+          ? `Notificaciones activadas para ${spName}`
+          : `Notificaciones silenciadas para ${spName}`
+      );
+    },
+    [user?.id, permissionsState.notifications, spaces, showToast]
+  );
 
   const handleRetryCameraPermission = useCallback(async () => {
     const status = await requestCameraPermission();
@@ -628,6 +725,8 @@ export default function App() {
     let active = true;
 
     async function loadSpaces() {
+      setSpaceNotifPrefs(readCachedSpaceNotificationPrefs(userId));
+
       const cachedList = readCachedUserSpaces(userId);
       if (cachedList.length > 0 && active) {
         setSpaces(cachedList);
@@ -638,8 +737,12 @@ export default function App() {
       }
 
       try {
-        const list = await fetchUserSpaces({ id: userId });
+        const [list, syncedPrefs] = await Promise.all([
+          fetchUserSpaces({ id: userId }),
+          fetchSpaceNotificationPrefs(userId, getLatestPushToken() || ''),
+        ]);
         if (!active) return;
+        setSpaceNotifPrefs(syncedPrefs);
         setSpaces(list);
         writeCachedUserSpaces(userId, list);
 
@@ -670,6 +773,8 @@ export default function App() {
     if (!isAppEnvironment || !spaceId) {
       setProducts([]);
       setOrders([]);
+      setPendingOfflineCount(0);
+      setActivityEntries([]);
       return;
     }
 
@@ -680,6 +785,9 @@ export default function App() {
     } catch {
       // Ignorar
     }
+
+    setPendingOfflineCount(readOfflineQueue(spaceId).length);
+    setActivityEntries(readActivityLog(spaceId));
 
     const cachedSnapshot = readCachedSpaceData(spaceId);
     if (cachedSnapshot && active) {
@@ -692,11 +800,20 @@ export default function App() {
 
     async function loadSpaceData() {
       try {
+        if (offlineFlushFnRef.current) {
+          await offlineFlushFnRef.current(spaceId);
+        }
         const [prdList, ordList] = await Promise.all([
           fetchSpaceProducts(spaceId),
           fetchSpaceOrders(spaceId),
         ]);
         if (!active) return;
+
+        const offlinePendingOrders = new Map(
+          readOfflineQueue(spaceId)
+            .filter((item) => item.type === 'order_status')
+            .map((item) => [item.orderId, item])
+        );
 
         setProducts((prev) => {
           const serverIds = new Set(prdList.map((r) => r.id));
@@ -737,7 +854,16 @@ export default function App() {
           return next;
         });
 
-        setOrders(ordList);
+        setOrders(
+          offlinePendingOrders.size > 0
+            ? ordList.map((o) => {
+                const pendingOrd = offlinePendingOrders.get(o.id);
+                return pendingOrd
+                  ? { ...o, status: pendingOrd.nextStatus }
+                  : o;
+              })
+            : ordList
+        );
       } catch {
         // Mantener el snapshot válido en pantalla ante fallos temporales de red
       }
@@ -754,6 +880,9 @@ export default function App() {
           scheduleWriteCachedSpaceData(spaceId);
           return next;
         });
+        if (!isSpaceNotificationEnabled(spaceNotifPrefsRef.current, spaceId)) {
+          return;
+        }
         if (!tryClaimOrderNotification(incomingOrder.id)) {
           return;
         }
@@ -833,15 +962,34 @@ export default function App() {
         });
       },
       onSubscribed: (isReconnect) => {
-        // Solo re-sincronizar si hubo desconexión real de WebSocket; nunca en cada cambio
-        if (isReconnect && active) {
+        // Re-sincronizar cola offline y estado remoto al reconectar Realtime
+        if (active && offlineFlushFnRef.current) {
+          offlineFlushFnRef.current(spaceId).then((flushedAny) => {
+            if ((flushedAny || isReconnect) && active) {
+              loadSpaceData();
+            }
+          });
+        } else if (isReconnect && active) {
           loadSpaceData();
         }
       },
     });
 
+    const handleOnlineReconnect = () => {
+      if (!active) return;
+      if (offlineFlushFnRef.current) {
+        offlineFlushFnRef.current(spaceId).then((flushedAny) => {
+          if (flushedAny && active) {
+            loadSpaceData();
+          }
+        });
+      }
+    };
+    window.addEventListener('online', handleOnlineReconnect);
+
     return () => {
       active = false;
+      window.removeEventListener('online', handleOnlineReconnect);
       cancelScheduledCacheWrite();
       unsubscribe();
     };
@@ -875,7 +1023,7 @@ export default function App() {
         setProducts([]);
         setOrders([]);
         setSpacesLoaded(true);
-        setActiveTab('despacho');
+        setActiveTab('escaner');
         showToast('Espacio eliminado');
       }
     },
@@ -907,6 +1055,94 @@ export default function App() {
     const ok = await pendingPromise;
     return Boolean(ok);
   }, []);
+
+  const flushOfflineQueue = useCallback(
+    async (targetSpaceId = activeSpaceIdRef.current) => {
+      if (!targetSpaceId || offlineFlushInFlightRef.current) return false;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return false;
+      }
+
+      const snapshot = readOfflineQueue(targetSpaceId);
+      if (snapshot.length === 0) {
+        if (targetSpaceId === activeSpaceIdRef.current) {
+          setPendingOfflineCount(0);
+        }
+        return false;
+      }
+
+      offlineFlushInFlightRef.current = true;
+      let flushedAny = false;
+
+      try {
+        for (const item of snapshot) {
+          if (item.type === 'stock_delta') {
+            const canProceed = await waitPendingCreate(item.productId);
+            if (!canProceed) {
+              removeOfflineMutation(targetSpaceId, item.id);
+              continue;
+            }
+            try {
+              await adjustProductStock(item.productId, item.delta);
+              removeOfflineMutation(targetSpaceId, item.id);
+              flushedAny = true;
+            } catch (err) {
+              if (isLikelyNetworkError(err)) {
+                break;
+              }
+              // Error lógico permanente (ej. producto eliminado): descartar para destrabar cola
+              removeOfflineMutation(targetSpaceId, item.id);
+            }
+          } else if (item.type === 'order_status') {
+            try {
+              await dispatchOrderAndDeductStock(
+                item.orderId,
+                item.nextStatus,
+                item.stockAdjustments || []
+              );
+              removeOfflineMutation(targetSpaceId, item.id);
+              flushedAny = true;
+            } catch (err) {
+              if (isLikelyNetworkError(err)) {
+                break;
+              }
+              removeOfflineMutation(targetSpaceId, item.id);
+              showToast(err?.message || 'Un pedido offline requirió revisión');
+            }
+          }
+        }
+      } finally {
+        offlineFlushInFlightRef.current = false;
+        if (targetSpaceId === activeSpaceIdRef.current) {
+          const remaining = readOfflineQueue(targetSpaceId).length;
+          setPendingOfflineCount(remaining);
+          if (flushedAny && remaining === 0) {
+            showToast('Cambios offline sincronizados');
+          }
+        }
+      }
+
+      return flushedAny;
+    },
+    [waitPendingCreate, showToast]
+  );
+
+  offlineFlushFnRef.current = flushOfflineQueue;
+
+  const openTrainWizard = useCallback(
+    ({ product = null, initialSku = '', returnTab = null } = {}) => {
+      setTrainWizardState((prev) => ({
+        product: product || null,
+        initialSku: initialSku || '',
+        returnTab:
+          returnTab ||
+          (activeTab === 'aprender' ? prev.returnTab : activeTab) ||
+          'escaner',
+      }));
+      setActiveTab('aprender');
+    },
+    [activeTab]
+  );
 
   // Optimistic UI (0 ms) con UUID definitivo generado en cliente (cero temp_ y cero colisiones con Realtime)
   const handleRegisterProduct = useCallback(
@@ -1136,8 +1372,20 @@ export default function App() {
                 pendingDeltaToSendRef.current.get(productId)?.deltaSum || 0;
               const orderPending =
                 pendingOrderStockCountRef.current.get(productId) || 0;
+              const hasOfflineStockPending = spaceId
+                ? readOfflineQueue(spaceId).some(
+                    (item) =>
+                      item.type === 'stock_delta' &&
+                      item.productId === productId
+                  )
+                : false;
 
-              if (updated && morePendingDelta === 0 && orderPending === 0) {
+              if (
+                updated &&
+                morePendingDelta === 0 &&
+                orderPending === 0 &&
+                !hasOfflineStockPending
+              ) {
                 setProducts((prev) =>
                   prev.map((p) =>
                     p.id === productId
@@ -1150,6 +1398,8 @@ export default function App() {
                   )
                 );
                 if (spaceId) scheduleWriteCachedSpaceData(spaceId);
+              } else if (hasOfflineStockPending && spaceId && offlineFlushFnRef.current) {
+                offlineFlushFnRef.current(spaceId);
               }
             }
 
@@ -1157,21 +1407,39 @@ export default function App() {
           } catch (err) {
             const stillSameSpace =
               !spaceId || spaceId === activeSpaceIdRef.current;
-            if (stillSameSpace && appliedSum !== 0) {
-              setProducts((prev) =>
-                prev.map((p) =>
-                  p.id === productId
-                    ? {
-                        ...p,
-                        stock: Math.max(0, Number(p.stock || 0) - appliedSum),
-                      }
-                    : p
-                )
+            if (isLikelyNetworkError(err) && spaceId) {
+              const targetProd = productsRef.current.find(
+                (p) => p.id === productId
               );
-              if (spaceId) scheduleWriteCachedSpaceData(spaceId);
+              const nextQueue = enqueueOfflineMutation(spaceId, {
+                type: 'stock_delta',
+                productId,
+                productName: targetProd?.name || null,
+                delta: deltaSum,
+              });
+              if (stillSameSpace) {
+                setPendingOfflineCount(nextQueue.length);
+              }
+              for (const w of waiters) {
+                w.resolve({ offlineQueued: true, delta: deltaSum });
+              }
+            } else {
+              if (stillSameSpace && appliedSum !== 0) {
+                setProducts((prev) =>
+                  prev.map((p) =>
+                    p.id === productId
+                      ? {
+                          ...p,
+                          stock: Math.max(0, Number(p.stock || 0) - appliedSum),
+                        }
+                      : p
+                  )
+                );
+                if (spaceId) scheduleWriteCachedSpaceData(spaceId);
+              }
+              showToast(err?.message || 'Error al ajustar stock');
+              for (const w of waiters) w.reject(err);
             }
-            showToast(err?.message || 'Error al ajustar stock');
-            for (const w of waiters) w.reject(err);
           }
         }
       } finally {
@@ -1185,7 +1453,7 @@ export default function App() {
   );
 
   const handleAdjustStockDelta = useCallback(
-    (productId, delta) => {
+    (productId, delta, meta = {}) => {
       const safeDelta = Number.parseInt(delta, 10) || 0;
       const currentItem = productsRef.current.find((p) => p.id === productId);
       if (!currentItem || safeDelta === 0) return Promise.resolve(null);
@@ -1202,7 +1470,27 @@ export default function App() {
             : p
         )
       );
-      if (spaceId) scheduleWriteCachedSpaceData(spaceId);
+      if (spaceId) {
+        scheduleWriteCachedSpaceData(spaceId);
+        if (meta?.isUndo) {
+          setActivityEntries(
+            revertLastActivityForProduct(spaceId, productId, meta.undoDelta)
+          );
+        } else if (!meta?.skipActivity && actualAppliedDelta !== 0) {
+          const isOffline =
+            typeof navigator !== 'undefined' && navigator.onLine === false;
+          setActivityEntries(
+            appendActivityEntry(spaceId, {
+              productId,
+              productName: currentItem.name || 'Producto',
+              sku: currentItem.sku || null,
+              delta: actualAppliedDelta,
+              source: meta?.source || 'scanner',
+              offlinePending: isOffline,
+            })
+          );
+        }
+      }
 
       return new Promise((resolve, reject) => {
         const existing = pendingDeltaToSendRef.current.get(productId) || {
@@ -1392,7 +1680,29 @@ export default function App() {
         );
       }
 
-      if (spaceId) scheduleWriteCachedSpaceData(spaceId);
+      if (spaceId) {
+        scheduleWriteCachedSpaceData(spaceId);
+        if (stockAdjustments.length > 0) {
+          let nextLog = null;
+          for (const adj of stockAdjustments) {
+            if (!adj.actualAppliedDelta) continue;
+            const prod = productsRef.current.find((p) => p.id === adj.productId);
+            nextLog = appendActivityEntry(spaceId, {
+              productId: adj.productId,
+              productName: prod?.name || 'Producto',
+              sku: prod?.sku || null,
+              delta: adj.actualAppliedDelta,
+              source: 'despacho',
+              note: prevOrder.order_code
+                ? `Pedido ${prevOrder.order_code}`
+                : 'Despacho pedido',
+              offlinePending:
+                typeof navigator !== 'undefined' && navigator.onLine === false,
+            });
+          }
+          if (nextLog) setActivityEntries(nextLog);
+        }
+      }
 
       const prevOrderQueue = orderQueuesRef.current.get(orderId) || Promise.resolve();
       const orderTask = prevOrderQueue
@@ -1473,6 +1783,36 @@ export default function App() {
             }
             if (spaceId) scheduleWriteCachedSpaceData(spaceId);
           } catch (err) {
+            if (isLikelyNetworkError(err) && spaceId) {
+              if (stockAdjustments.length > 0) {
+                for (const adj of stockAdjustments) {
+                  const prevOrderCnt =
+                    pendingOrderStockCountRef.current.get(adj.productId) || 1;
+                  const remainingOrderCount = Math.max(0, prevOrderCnt - 1);
+                  if (remainingOrderCount === 0) {
+                    pendingOrderStockCountRef.current.delete(adj.productId);
+                  } else {
+                    pendingOrderStockCountRef.current.set(
+                      adj.productId,
+                      remainingOrderCount
+                    );
+                  }
+                }
+              }
+              const nextQueue = enqueueOfflineMutation(spaceId, {
+                type: 'order_status',
+                orderId,
+                nextStatus,
+                stockAdjustments,
+              });
+              if (spaceId === activeSpaceIdRef.current) {
+                setPendingOfflineCount(nextQueue.length);
+              }
+              scheduleWriteCachedSpaceData(spaceId);
+              showToast('Sin conexión • Cambio guardado para sincronizar');
+              return;
+            }
+
             setOrders((prev) =>
               prev.map((o) =>
                 o.id === orderId
@@ -1565,12 +1905,20 @@ export default function App() {
     setUser(null);
     setSpaces([]);
     setActiveSpace(null);
+    setSpaceNotifPrefs({});
     setProducts([]);
     setOrders([]);
+    setPendingOfflineCount(0);
+    setActivityEntries([]);
     setSpacesLoaded(false);
   };
 
   const handleCreateSpace = async ({ name, location }) => {
+    if (spaces.length >= MAX_SPACES_PER_USER) {
+      throw new Error(
+        `Has alcanzado el límite máximo de ${MAX_SPACES_PER_USER} almacenes por usuario.`
+      );
+    }
     const created = await createWarehouseSpace({
       name,
       location: location || 'Principal',
@@ -1588,7 +1936,18 @@ export default function App() {
   };
 
   const handleJoinSpace = async ({ joinCode }) => {
-    const joined = await joinWarehouseSpace({ joinCode, user });
+    const cleanCode = (joinCode || '').trim().toUpperCase();
+    const alreadyMember = spaces.some(
+      (s) =>
+        (s.join_code || s.warehouse_code || '').trim().toUpperCase() ===
+        cleanCode
+    );
+    if (!alreadyMember && spaces.length >= MAX_SPACES_PER_USER) {
+      throw new Error(
+        `Has alcanzado el límite máximo de ${MAX_SPACES_PER_USER} almacenes por usuario.`
+      );
+    }
+    const joined = await joinWarehouseSpace({ joinCode: cleanCode, user });
     setSpaces((prev) => {
       const next = [joined, ...prev.filter((s) => s.id !== joined.id)];
       if (userId) writeCachedUserSpaces(userId, next);
@@ -1755,33 +2114,64 @@ export default function App() {
               updateAvailable={updateAvailable}
               isUpdating={isUpdating}
               onApplyUpdate={applyUpdate}
+              pendingOfflineCount={pendingOfflineCount}
+              onSyncOfflineNow={() => flushOfflineQueue(activeSpace?.id)}
+              onOpenVincular={() =>
+                setActiveTab((prev) =>
+                  prev === 'vincular' ? 'escaner' : 'vincular'
+                )
+              }
+              isVincularActive={activeTab === 'vincular'}
+              spaceNotifPrefs={spaceNotifPrefs}
+              maxSpaces={MAX_SPACES_PER_USER}
             />
 
-            <main className="flex-1 overflow-y-auto no-scrollbar px-5 pt-3 pb-28">
+            <main
+              className={`flex-1 overflow-y-auto no-scrollbar px-4 sm:px-5 pt-2.5 ${
+                activeTab === 'aprender' ? 'pb-8' : 'pb-28'
+              }`}
+            >
               <Suspense fallback={<TabLoaderFallback />}>
                 {activeTab === 'despacho' && (
                   <DespachoTab
                     orders={orders}
+                    activityEntries={activityEntries}
                     onUpdateStatus={handleUpdateOrderStatus}
+                    showToast={showToast}
                   />
                 )}
 
                 {activeTab === 'escaner' && (
                   <EscanerTab
                     products={products}
-                    onAdjustStockWithSample={handleUpdateProduct}
                     onAdjustStockDelta={handleAdjustStockDelta}
                     onReinforceProductScan={handleReinforceProductScan}
+                    onOpenTrainWizard={({ product = null, initialSku = '' } = {}) =>
+                      openTrainWizard({ product, initialSku, returnTab: 'escaner' })
+                    }
                     cameraPermission={permissionsState.camera}
+                    startupPermsSettled={startupPermsSettled}
                     onRetryCameraPermission={handleRetryCameraPermission}
+                    showToast={showToast}
                   />
                 )}
 
                 {activeTab === 'aprender' && (
                   <AprenderTab
                     products={products}
+                    initialProduct={trainWizardState.product}
+                    initialSku={trainWizardState.initialSku}
                     onUpdateProduct={handleUpdateProduct}
                     onRegisterProduct={handleRegisterProduct}
+                    onClose={() => {
+                      const dest = trainWizardState.returnTab || 'almacen';
+                      setTrainWizardState({
+                        product: null,
+                        initialSku: '',
+                        returnTab: 'escaner',
+                      });
+                      setActiveTab(dest);
+                    }}
                     cameraPermission={permissionsState.camera}
                     onRetryCameraPermission={handleRetryCameraPermission}
                     showToast={showToast}
@@ -1795,6 +2185,9 @@ export default function App() {
                     onAdjustStockDelta={handleAdjustStockDelta}
                     onRegisterProduct={handleRegisterProduct}
                     onDeleteProduct={handleDeleteProduct}
+                    onOpenTrainWizard={({ product = null, initialSku = '' } = {}) =>
+                      openTrainWizard({ product, initialSku, returnTab: 'almacen' })
+                    }
                     showToast={showToast}
                   />
                 )}
@@ -1802,8 +2195,12 @@ export default function App() {
                 {activeTab === 'vincular' && (
                   <VincularTab
                     activeSpace={activeSpace}
+                    spaces={spaces}
+                    spaceNotifPrefs={spaceNotifPrefs}
+                    onToggleSpaceNotifications={handleToggleSpaceNotifications}
                     onSaveAllowedDomain={handleSaveAllowedDomain}
                     onDeleteSpace={handleDeleteSpace}
+                    onBack={() => setActiveTab('escaner')}
                     showToast={showToast}
                   />
                 )}
@@ -1811,7 +2208,13 @@ export default function App() {
             </main>
 
             {toastMessage && (
-              <div className="fixed bottom-[calc(9.5rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 z-40 max-w-[320px] w-[calc(100%-2.5rem)] pointer-events-none animate-sheet-up">
+              <div
+                className={`fixed left-1/2 -translate-x-1/2 z-40 max-w-[320px] w-[calc(100%-2.5rem)] pointer-events-none animate-sheet-up ${
+                  activeTab === 'aprender'
+                    ? 'bottom-[calc(1.5rem+env(safe-area-inset-bottom,0px))]'
+                    : 'bottom-[calc(6.5rem+env(safe-area-inset-bottom,0px))]'
+                }`}
+              >
                 <div className="flex items-center justify-center gap-2 px-4 py-3 rounded-2xl bg-[#1A1A1E] border border-white/[0.12] text-white text-xs font-medium shadow-2xl">
                   <Check className="w-4 h-4 text-[#10B981] shrink-0" />
                   <span className="truncate">{toastMessage}</span>
@@ -1819,46 +2222,48 @@ export default function App() {
               </div>
             )}
 
-            {/* Barra inferior ergonómica de 5 pestañas con safe-area */}
-            <nav className="sticky bottom-0 z-30 bg-[#050505]/95 border-t border-white/[0.06] px-3 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
-              <div className="grid grid-cols-5 gap-1 rounded-3xl bg-[#121215] border border-white/[0.08] p-1.5">
-                {TABS.map((tab) => {
-                  const Icon = tab.icon;
-                  const isActive = activeTab === tab.id;
-                  const showBadge =
-                    tab.id === 'despacho' && activeDeliveriesCount > 0;
+            {/* Barra inferior ergonómica de 3 pestañas principales con safe-area */}
+            {activeTab !== 'aprender' && (
+              <nav className="sticky bottom-0 z-30 bg-[#050505]/95 border-t border-white/[0.06] px-4 pt-2 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
+                <div className="grid grid-cols-3 gap-1.5 rounded-3xl bg-[#121215] border border-white/[0.08] p-1.5">
+                  {TABS.map((tab) => {
+                    const Icon = tab.icon;
+                    const isActive = activeTab === tab.id;
+                    const showBadge =
+                      tab.id === 'despacho' && activeDeliveriesCount > 0;
 
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`relative min-h-[50px] flex flex-col items-center justify-center py-2 px-0.5 rounded-2xl transition active:scale-[0.96] ${
-                        isActive
-                          ? 'bg-[#1A1A1E] border border-[#10B981]/35 text-[#10B981] shadow-[0_0_14px_rgba(16,185,129,0.16)]'
-                          : 'border border-transparent text-[#8E8E93] hover:text-white'
-                      }`}
-                    >
-                      <div className="relative">
-                        <Icon className="w-5 h-5" />
-                        {showBadge && (
-                          <span className="absolute -top-1 -right-2 min-w-[16px] h-[16px] px-1 rounded-full bg-[#10B981] text-black font-mono text-[9px] font-bold flex items-center justify-center shadow-[0_0_8px_rgba(16,185,129,0.5)]">
-                            {activeDeliveriesCount}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className={`mt-1 text-[10px] leading-none truncate max-w-full ${
-                          isActive ? 'font-semibold text-white' : 'font-medium'
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`relative min-h-[52px] flex flex-col items-center justify-center py-2 px-1 rounded-2xl transition active:scale-[0.96] ${
+                          isActive
+                            ? 'bg-[#1A1A1E] border border-[#10B981]/35 text-[#10B981] shadow-[0_0_14px_rgba(16,185,129,0.16)]'
+                            : 'border border-transparent text-[#8E8E93] hover:text-white'
                         }`}
                       >
-                        {tab.label}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </nav>
+                        <div className="relative">
+                          <Icon className="w-5 h-5" />
+                          {showBadge && (
+                            <span className="absolute -top-1 -right-2.5 min-w-[17px] h-[17px] px-1 rounded-full bg-[#10B981] text-black font-mono text-[10px] font-bold flex items-center justify-center shadow-[0_0_8px_rgba(16,185,129,0.5)]">
+                              {activeDeliveriesCount}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`mt-1 text-[11px] leading-none truncate max-w-full ${
+                            isActive ? 'font-semibold text-white' : 'font-medium'
+                          }`}
+                        >
+                          {tab.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </nav>
+            )}
           </>
         )}
       </div>

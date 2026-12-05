@@ -12,9 +12,12 @@ import {
   PHOTO_ANGLES,
   OCR_INTERMEDIATE_MIN,
   OCR_INTERMEDIATE_MAX,
-  computeOcrMatchBonus,
+  OCR_CONFIDENCE_BONUS,
   l2Normalize,
   cosineSimilarity,
+  dotProductFloat32,
+  toNormalizedFloat32Array,
+  buildCatalogVisionIndex,
   collectEmbeddingsFromSamples,
   getProductReferenceEmbeddings,
   getProductStructuralVectors,
@@ -28,6 +31,7 @@ import {
   pruneSpaceCachedProductEmbeddings,
   clearAllCachedProductEmbeddings,
 } from './visionCache';
+import { detectBarcodeInSource } from './barcodeScanner';
 import {
   VISION_INPUT_SIZE,
   LOW_LIGHT_LUMA_THRESHOLD,
@@ -35,6 +39,8 @@ import {
   computeAverageLuminance,
   preprocessFrameForVision,
   applySyntheticExposureVariant,
+  autoCropFocusedObject,
+  suppressResidualBackground,
 } from '../utils/visionPreprocess';
 
 export {
@@ -53,6 +59,8 @@ export {
   LOW_LIGHT_THRESHOLD_DELTA,
   l2Normalize,
   cosineSimilarity,
+  dotProductFloat32,
+  buildCatalogVisionIndex,
   collectEmbeddingsFromSamples,
   getProductReferenceEmbeddings,
   getProductStructuralVectors,
@@ -68,17 +76,17 @@ export {
 };
 
 export const CROP_SIZE = VISION_INPUT_SIZE; // 224x224
+export const GUIDED_ROI_RATIO = 0.62;
+export const FALLBACK_ROI_RATIO = 0.68;
 export const THUMB_QUALITY = 0.72;
-export const NEUTRAL_BG_RGB = [128, 128, 128];
-export const NEUTRAL_BG_HEX = '#808080';
 
 export const SOBEL_ROI_SIZE = 64;
 export const MIN_SOBEL_EDGE_SCORE = 11.5;
 export const MAX_STABLE_MOTION_DIFF = 6.8;
 export const ABORT_COUNTDOWN_MOTION_DIFF = 10.5;
 
-const STRUCTURAL_BLEND_WEIGHT = 0.16;
-const VISUAL_BLEND_WEIGHT = 1 - STRUCTURAL_BLEND_WEIGHT;
+const STRUCTURAL_BLEND_WEIGHT = 0.18;
+const VISUAL_BLEND_WEIGHT = 1 - STRUCTURAL_BLEND_WEIGHT; // 0.82
 
 let visionPkgPromise = null;
 function loadVisionPkg() {
@@ -119,26 +127,20 @@ function getModelCandidatePaths(localPath, remoteUrl) {
   return paths;
 }
 
-const OBJECT_DETECTOR_REMOTE =
-  'https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite';
 const IMAGE_EMBEDDER_REMOTE =
   'https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite';
-const SEGMENTER_REMOTE =
-  'https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite';
 
 let visionFilesetPromise = null;
-let detectorInstance = null;
-let detectorPromise = null;
 let embedderInstance = null;
 let embedderPromise = null;
-let segmenterInstance = null;
-let segmenterPromise = null;
 
-// Canvases ocultos preasignados y contextos cacheados (Zero-GC, alpha: false)
-let workCanvas = null;
-let workCtx = null;
+// Canvases ocultos mínimos preasignados Zero-GC (alpha: false)
 let cropCanvas = null;
 let cropCtx = null;
+let fallbackCropCanvas = null;
+let fallbackCropCtx = null;
+let fullSnapshotCanvas = null;
+let fullSnapshotCtx = null;
 let variantCanvas = null;
 let variantCtx = null;
 let variantImgDataBuf = null;
@@ -147,38 +149,12 @@ let focusCanvas = null;
 let focusCtx = null;
 let motionCanvas = null;
 let motionCtx = null;
-let maskMotionCanvas = null;
-let maskMotionCtx = null;
 
-// Arreglos tipados preasignados fuera del ciclo de inferencia (Zero-GC)
 const SOBEL_PIXELS = SOBEL_ROI_SIZE * SOBEL_ROI_SIZE;
 const focusGrayBuf = new Uint8Array(SOBEL_PIXELS);
 const motionGrayBufA = new Uint8Array(SOBEL_PIXELS);
 const motionGrayBufB = new Uint8Array(SOBEL_PIXELS);
 let useMotionBufA = true;
-const maskThumbBufA = new Uint8Array(256);
-const maskThumbBufB = new Uint8Array(256);
-let useMaskThumbA = true;
-
-// Caché ligera de la última máscara válida de InteractiveSegmenter para evitar inferencia redundante
-let lastSegMaskState = null;
-let liveSegSeq = 0;
-
-function getWorkCanvasAndCtx(width, height) {
-  if (!workCanvas) {
-    workCanvas = document.createElement('canvas');
-    workCanvas.width = width;
-    workCanvas.height = height;
-    workCtx = workCanvas.getContext('2d', {
-      willReadFrequently: true,
-      alpha: false,
-    });
-  } else if (workCanvas.width !== width || workCanvas.height !== height) {
-    workCanvas.width = width;
-    workCanvas.height = height;
-  }
-  return { canvas: workCanvas, ctx: workCtx };
-}
 
 function getCropCanvasAndCtx() {
   if (!cropCanvas) {
@@ -191,6 +167,32 @@ function getCropCanvasAndCtx() {
     });
   }
   return { canvas: cropCanvas, ctx: cropCtx };
+}
+
+function getFallbackCropCanvasAndCtx() {
+  if (!fallbackCropCanvas) {
+    fallbackCropCanvas = document.createElement('canvas');
+    fallbackCropCanvas.width = CROP_SIZE;
+    fallbackCropCanvas.height = CROP_SIZE;
+    fallbackCropCtx = fallbackCropCanvas.getContext('2d', {
+      willReadFrequently: true,
+      alpha: false,
+    });
+  }
+  return { canvas: fallbackCropCanvas, ctx: fallbackCropCtx };
+}
+
+function getFullSnapshotCanvasAndCtx() {
+  if (!fullSnapshotCanvas) {
+    fullSnapshotCanvas = document.createElement('canvas');
+    fullSnapshotCanvas.width = CROP_SIZE;
+    fullSnapshotCanvas.height = CROP_SIZE;
+    fullSnapshotCtx = fullSnapshotCanvas.getContext('2d', {
+      willReadFrequently: true,
+      alpha: false,
+    });
+  }
+  return { canvas: fullSnapshotCanvas, ctx: fullSnapshotCtx };
 }
 
 function getVariantCanvasAndCtx() {
@@ -241,19 +243,6 @@ function getMotionCanvasAndCtx() {
   return { canvas: motionCanvas, ctx: motionCtx };
 }
 
-function getMaskMotionCanvasAndCtx() {
-  if (!maskMotionCanvas) {
-    maskMotionCanvas = document.createElement('canvas');
-    maskMotionCanvas.width = 16;
-    maskMotionCanvas.height = 16;
-    maskMotionCtx = maskMotionCanvas.getContext('2d', {
-      willReadFrequently: true,
-      alpha: false,
-    });
-  }
-  return { canvas: maskMotionCanvas, ctx: maskMotionCtx };
-}
-
 /**
  * Resuelve el runtime WASM de MediaPipe Vision Tasks (primero local offline en `/vision/wasm`).
  */
@@ -291,7 +280,7 @@ async function getVisionFileset() {
 }
 
 /**
- * Crea una instancia MediaPipe priorizando delegado GPU (WebGL) con respaldo automático CPU (WASM).
+ * Crea la instancia MediaPipe priorizando delegado GPU (WebGL) con respaldo CPU (WASM).
  */
 async function createTaskWithOfflineFallback(
   factory,
@@ -317,57 +306,12 @@ async function createTaskWithOfflineFallback(
       }
     }
   }
-  throw lastError || new Error('No se pudo cargar el modelo MediaPipe');
+  throw lastError || new Error('No se pudo cargar MobileNetV3 ImageEmbedder');
 }
 
 /**
- * Inicializa ObjectDetector (`efficientdet_lite0.tflite`) como singleton con reintento seguro.
- */
-export async function getObjectDetector() {
-  if (detectorInstance) return detectorInstance;
-  if (detectorPromise) return detectorPromise;
-
-  detectorPromise = (async () => {
-    try {
-      const [{ ObjectDetector }, vision] = await Promise.all([
-        loadVisionPkg(),
-        getVisionFileset(),
-      ]);
-      if (!vision) {
-        detectorPromise = null;
-        return null;
-      }
-
-      detectorInstance = await createTaskWithOfflineFallback(
-        ObjectDetector.createFromOptions.bind(ObjectDetector),
-        vision,
-        getModelCandidatePaths(
-          '/vision/models/efficientdet_lite0.tflite',
-          OBJECT_DETECTOR_REMOTE
-        ),
-        {
-          baseOptions: {},
-          runningMode: 'IMAGE',
-          scoreThreshold: 0.32,
-          maxResults: 6,
-        }
-      );
-      return detectorInstance;
-    } catch (err) {
-      if (import.meta.env.DEV) {
-        console.warn('[VIZO][Vision] No se pudo inicializar ObjectDetector:', err);
-      }
-      visionFilesetPromise = null;
-      detectorPromise = null;
-      return null;
-    }
-  })();
-
-  return detectorPromise;
-}
-
-/**
- * Inicializa ImageEmbedder (`mobilenet_v3_small.tflite`) como singleton con reintento seguro.
+ * Inicializa únicamente ImageEmbedder (`mobilenet_v3_small.tflite`, 4.12 MB) como singleton.
+ * Eliminados efficientdet_lite0 y magic_touch del flujo para máxima fluidez y cero lag en Android.
  */
 export async function getImageEmbedder() {
   if (embedderInstance) return embedderInstance;
@@ -413,748 +357,171 @@ export async function getImageEmbedder() {
 }
 
 /**
- * Inicializa InteractiveSegmenterLegacy (`magic_touch.tflite`) para extraer la silueta exacta sin fondo.
- */
-export async function getSegmenter() {
-  if (segmenterInstance) return segmenterInstance;
-  if (segmenterPromise) return segmenterPromise;
-
-  segmenterPromise = (async () => {
-    try {
-      const [{ InteractiveSegmenterLegacy }, vision] = await Promise.all([
-        loadVisionPkg(),
-        getVisionFileset(),
-      ]);
-      if (!vision) {
-        segmenterPromise = null;
-        return null;
-      }
-
-      segmenterInstance = await createTaskWithOfflineFallback(
-        InteractiveSegmenterLegacy.createFromOptions.bind(
-          InteractiveSegmenterLegacy
-        ),
-        vision,
-        getModelCandidatePaths(
-          '/vision/models/magic_touch.tflite',
-          SEGMENTER_REMOTE
-        ),
-        {
-          baseOptions: {},
-          outputCategoryMask: false,
-          outputConfidenceMasks: true,
-        }
-      );
-      return segmenterInstance;
-    } catch (err) {
-      if (import.meta.env.DEV) {
-        console.warn(
-          '[VIZO][Vision] InteractiveSegmenterLegacy no disponible, usando recorte limpio:',
-          err
-        );
-      }
-      visionFilesetPromise = null;
-      segmenterPromise = null;
-      return null;
-    }
-  })();
-
-  return segmenterPromise;
-}
-
-/**
- * Precalienta ObjectDetector, ImageEmbedder y el segmentador de silueta en paralelo.
+ * Precalienta exclusivamente MobileNetV3 ImageEmbedder.
  */
 export async function initProductVision() {
-  const [detector, embedder, segmenter] = await Promise.all([
-    getObjectDetector(),
-    getImageEmbedder(),
-    getSegmenter(),
-  ]);
+  const embedder = await getImageEmbedder();
   return {
     ready: Boolean(embedder),
-    hasDetector: Boolean(detector),
+    hasDetector: false,
     hasEmbedder: Boolean(embedder),
-    hasSegmenter: Boolean(segmenter),
+    hasSegmenter: false,
   };
 }
 
 /**
- * Libera instancias WebGL/WASM de MediaPipe y worker OCR al salir de pestañas con cámara.
+ * Libera la instancia WebGL/WASM al salir de pestañas con cámara.
  */
 export function disposeProductVision() {
-  try {
-    detectorInstance?.close?.();
-  } catch {
-    // Ignorar error de cierre
-  }
   try {
     embedderInstance?.close?.();
   } catch {
     // Ignorar error de cierre
   }
-  try {
-    segmenterInstance?.close?.();
-  } catch {
-    // Ignorar error de cierre
-  }
-
-  detectorInstance = null;
-  detectorPromise = null;
   embedderInstance = null;
   embedderPromise = null;
-  segmenterInstance = null;
-  segmenterPromise = null;
   visionFilesetPromise = null;
-  lastSegMaskState = null;
-  liveSegSeq = 0;
-
-  if (
-    typeof window !== 'undefined' &&
-    typeof window.__vizoDisposeOcrWorker === 'function'
-  ) {
-    window.__vizoDisposeOcrWorker();
-  }
 }
 
 /**
- * Dibuja un <video> o <img> en un canvas de trabajo reutilizable (máx 384px)
- * y mide la luminancia ambiental real Y_avg del frame.
+ * Extrae y dibuja el recorte cuadrado central guiado (`GUIDED_ROI_RATIO = 0.62` en video en vivo
+ * o `0.88` en imágenes cargadas de galería) directamente hacia el canvas único 224x224.
+ * Cero copias intermedias en memoria.
  */
-function drawSourceToFrameCanvas(sourceEl) {
+function cropGuidedRoiToCanvas(
+  sourceEl,
+  { roiRatio = null, targetPair = null } = {}
+) {
   if (!sourceEl) return null;
   const sw =
     sourceEl.videoWidth || sourceEl.naturalWidth || sourceEl.width || 0;
   const sh =
     sourceEl.videoHeight || sourceEl.naturalHeight || sourceEl.height || 0;
-  if (sw <= 0 || sh <= 0) return null;
+  if (sw < 16 || sh < 16) return null;
 
-  const maxSide = 384;
-  const scale = Math.min(1, maxSide / Math.max(sw, sh));
-  const dw = Math.max(32, Math.round(sw * scale));
-  const dh = Math.max(32, Math.round(sh * scale));
+  const isVideo = Boolean(sourceEl.videoWidth);
+  const ratio =
+    typeof roiRatio === 'number' && roiRatio > 0.1 && roiRatio <= 1
+      ? roiRatio
+      : isVideo
+      ? GUIDED_ROI_RATIO
+      : 0.88;
 
-  const { canvas, ctx } = getWorkCanvasAndCtx(dw, dh);
-  if (!ctx) return null;
+  const roiSide = Math.max(16, Math.round(Math.min(sw, sh) * ratio));
+  const sx = Math.max(0, Math.round((sw - roiSide) * 0.5));
+  const sy = Math.max(0, Math.round((sh - roiSide) * 0.5));
+
+  const { canvas: cCanvas, ctx: cCtx } = targetPair || getCropCanvasAndCtx();
+  if (!cCtx) return null;
 
   try {
-    ctx.drawImage(sourceEl, 0, 0, dw, dh);
-    const frameImgData = ctx.getImageData(0, 0, dw, dh);
-    const avgLuminance = computeAverageLuminance(frameImgData, { stride: 4 });
-    return { canvas, width: dw, height: dh, avgLuminance };
+    cCtx.drawImage(sourceEl, sx, sy, roiSide, roiSide, 0, 0, CROP_SIZE, CROP_SIZE);
   } catch {
     return null;
   }
-}
-
-/**
- * Selecciona la detección más relevante de un objeto/producto (ignorando 'person').
- */
-function pickPrimaryObjectDetection(detections = [], frameWidth, frameHeight) {
-  if (!Array.isArray(detections) || detections.length === 0) return null;
-
-  const frameCx = frameWidth / 2;
-  const frameCy = frameHeight / 2;
-  const maxDist = Math.hypot(frameCx, frameCy) || 1;
-
-  const candidates = detections
-    .filter((d) => {
-      const box = d?.boundingBox;
-      if (!box || box.width < 16 || box.height < 16) return false;
-      const cat = (d.categories?.[0]?.categoryName || '').toLowerCase();
-      return cat !== 'person';
-    })
-    .map((d) => {
-      const box = d.boundingBox;
-      const score = Number(d.categories?.[0]?.score || 0);
-      const cx = box.originX + box.width / 2;
-      const cy = box.originY + box.height / 2;
-      const centerBonus = 1 - Math.hypot(cx - frameCx, cy - frameCy) / maxDist;
-      const areaRatio = (box.width * box.height) / (frameWidth * frameHeight);
-      const sizePenalty = areaRatio > 0.92 ? 0.75 : 1;
-      const rank = (score * 0.65 + centerBonus * 0.35) * sizePenalty;
-      return { detection: d, rank };
-    })
-    .sort((a, b) => b.rank - a.rank);
-
-  return candidates[0]?.detection || null;
-}
-
-/**
- * Dibuja una región directamente en el único canvas fijo 224x224 con letterbox #808080 (Zero-GC).
- */
-function letterboxRegionToCropCanvas(sourceCanvas, x, y, w, h) {
-  const { canvas: out, ctx } = getCropCanvasAndCtx();
-  ctx.fillStyle = NEUTRAL_BG_HEX;
-  ctx.fillRect(0, 0, CROP_SIZE, CROP_SIZE);
-
-  const scale = Math.min(CROP_SIZE / w, CROP_SIZE / h);
-  const targetW = Math.max(1, Math.round(w * scale));
-  const targetH = Math.max(1, Math.round(h * scale));
-  const dx = Math.floor((CROP_SIZE - targetW) / 2);
-  const dy = Math.floor((CROP_SIZE - targetH) / 2);
-
-  ctx.drawImage(sourceCanvas, x, y, w, h, dx, dy, targetW, targetH);
 
   return {
-    cropCanvas: out,
-    cropCtx: ctx,
-    contentRect: { dx, dy, dw: targetW, dh: targetH },
-  };
-}
-
-function cropBoundingBoxToCanvas(frameCanvas, box, frameW, frameH) {
-  const padX = box.width * 0.06;
-  const padY = box.height * 0.06;
-
-  const x = Math.max(0, Math.floor(box.originX - padX));
-  const y = Math.max(0, Math.floor(box.originY - padY));
-  const right = Math.min(frameW, Math.ceil(box.originX + box.width + padX));
-  const bottom = Math.min(frameH, Math.ceil(box.originY + box.height + padY));
-  const w = Math.max(16, right - x);
-  const h = Math.max(16, bottom - y);
-
-  const res = letterboxRegionToCropCanvas(frameCanvas, x, y, w, h);
-
-  return {
-    ...res,
+    cropCanvas: cCanvas,
+    cropCtx: cCtx,
+    sourceWidth: sw,
+    sourceHeight: sh,
     normalizedBox: {
-      x: x / frameW,
-      y: y / frameH,
-      width: w / frameW,
-      height: h / frameH,
+      originX: sx / sw,
+      originY: sy / sh,
+      width: roiSide / sw,
+      height: roiSide / sh,
     },
   };
 }
 
-function cropCenterFallbackToCanvas(frameCanvas, frameW, frameH, ratio = 0.6) {
-  const minSide = Math.min(frameW, frameH);
-  const side = Math.max(24, Math.floor(minSide * ratio));
-  const x = Math.floor((frameW - side) / 2);
-  const y = Math.floor((frameH - side) / 2);
-
-  const res = letterboxRegionToCropCanvas(frameCanvas, x, y, side, side);
-
-  return {
-    ...res,
-    normalizedBox: {
-      x: x / frameW,
-      y: y / frameH,
-      width: side / frameW,
-      height: side / frameH,
-    },
-  };
-}
-
-function isBoxSimilar(boxA, boxB, frameW, frameH) {
-  if (!boxA || !boxB) return false;
-  const cxA = (boxA.originX + boxA.width / 2) / frameW;
-  const cyA = (boxA.originY + boxA.height / 2) / frameH;
-  const cxB = (boxB.originX + boxB.width / 2) / frameW;
-  const cyB = (boxB.originY + boxB.height / 2) / frameH;
-  const wA = boxA.width / frameW;
-  const hA = boxA.height / frameH;
-  const wB = boxB.width / frameW;
-  const hB = boxB.height / frameH;
-
-  return (
-    Math.abs(cxA - cxB) <= 0.045 &&
-    Math.abs(cyA - cyB) <= 0.045 &&
-    Math.abs(wA - wB) <= 0.1 &&
-    Math.abs(hA - hB) <= 0.1
-  );
-}
-
-function computeFastMaskThumb(frameCanvas, frameW, frameH) {
-  const { ctx } = getMaskMotionCanvasAndCtx();
-  if (!ctx) return null;
-  ctx.drawImage(frameCanvas, 0, 0, frameW, frameH, 0, 0, 16, 16);
-  const { data } = ctx.getImageData(0, 0, 16, 16);
-  const out = useMaskThumbA ? maskThumbBufA : maskThumbBufB;
-  useMaskThumbA = !useMaskThumbA;
-  for (let i = 0; i < 256; i++) {
-    const p = i * 4;
-    out[i] = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
-  }
-  return out;
-}
-
-function computeThumbDiff(thumbA, thumbB) {
-  if (!thumbA || !thumbB || thumbA.length !== thumbB.length) return 999;
-  let sum = 0;
-  for (let i = 0; i < thumbA.length; i++) {
-    sum += Math.abs(thumbA[i] - thumbB[i]);
-  }
-  return sum / thumbA.length;
-}
-
 /**
- * Aplica la máscara de confianza directamente sobre el único canvas fijo 224x224 (Zero-GC, sin redimensionar canvases).
- */
-function applyForegroundMaskToFrame(
-  fgData,
-  maskW,
-  maskH,
-  frameCanvas,
-  frameW,
-  frameH,
-  detectionBox = null
-) {
-  const winX0 = detectionBox
-    ? Math.max(
-        0,
-        Math.floor(
-          ((detectionBox.originX - detectionBox.width * 0.14) / frameW) * maskW
-        )
-      )
-    : Math.floor(maskW * 0.04);
-  const winY0 = detectionBox
-    ? Math.max(
-        0,
-        Math.floor(
-          ((detectionBox.originY - detectionBox.height * 0.14) / frameH) * maskH
-        )
-      )
-    : Math.floor(maskH * 0.04);
-  const winX1 = detectionBox
-    ? Math.min(
-        maskW - 1,
-        Math.ceil(
-          ((detectionBox.originX + detectionBox.width * 1.14) / frameW) * maskW
-        )
-      )
-    : Math.ceil(maskW * 0.96);
-  const winY1 = detectionBox
-    ? Math.min(
-        maskH - 1,
-        Math.ceil(
-          ((detectionBox.originY + detectionBox.height * 1.14) / frameH) * maskH
-        )
-      )
-    : Math.ceil(maskH * 0.96);
-
-  let minMx = maskW;
-  let minMy = maskH;
-  let maxMx = -1;
-  let maxMy = -1;
-  let fgCount = 0;
-  const totalWindow = Math.max(1, (winX1 - winX0 + 1) * (winY1 - winY0 + 1));
-
-  for (let my = winY0; my <= winY1; my++) {
-    const row = my * maskW;
-    for (let mx = winX0; mx <= winX1; mx++) {
-      if (fgData[row + mx] >= 0.42) {
-        fgCount++;
-        if (mx < minMx) minMx = mx;
-        if (mx > maxMx) maxMx = mx;
-        if (my < minMy) minMy = my;
-        if (my > maxMy) maxMy = my;
-      }
-    }
-  }
-
-  const fgRatio = fgCount / totalWindow;
-  if (
-    fgRatio < 0.015 ||
-    fgRatio > 0.96 ||
-    maxMx - minMx < 6 ||
-    maxMy - minMy < 6
-  ) {
-    return null;
-  }
-
-  const scaleToFrameX = frameW / maskW;
-  const scaleToFrameY = frameH / maskH;
-
-  const fx0 = Math.max(0, Math.floor(minMx * scaleToFrameX) - 2);
-  const fy0 = Math.max(0, Math.floor(minMy * scaleToFrameY) - 2);
-  const fx1 = Math.min(frameW, Math.ceil((maxMx + 1) * scaleToFrameX) + 2);
-  const fy1 = Math.min(frameH, Math.ceil((maxMy + 1) * scaleToFrameY) + 2);
-  const bw = Math.max(16, fx1 - fx0);
-  const bh = Math.max(16, fy1 - fy0);
-
-  const { canvas: out, ctx: outCtx } = getCropCanvasAndCtx();
-  outCtx.fillStyle = NEUTRAL_BG_HEX;
-  outCtx.fillRect(0, 0, CROP_SIZE, CROP_SIZE);
-
-  const scale = Math.min(CROP_SIZE / bw, CROP_SIZE / bh);
-  const dw = Math.max(1, Math.round(bw * scale));
-  const dh = Math.max(1, Math.round(bh * scale));
-  const dx = Math.floor((CROP_SIZE - dw) / 2);
-  const dy = Math.floor((CROP_SIZE - dh) / 2);
-
-  outCtx.drawImage(frameCanvas, fx0, fy0, bw, bh, dx, dy, dw, dh);
-
-  const imgData = outCtx.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
-  const rgba = imgData.data;
-  const [bgR, bgG, bgB] = NEUTRAL_BG_RGB;
-
-  for (let cy = dy; cy < dy + dh; cy++) {
-    const normY = (fy0 + ((cy - dy) / dh) * bh) / frameH;
-    const my = Math.max(0, Math.min(maskH - 1, Math.floor(normY * maskH)));
-    const maskRow = my * maskW;
-    const rowOffset = cy * CROP_SIZE * 4;
-
-    for (let cx = dx; cx < dx + dw; cx++) {
-      const normX = (fx0 + ((cx - dx) / dw) * bw) / frameW;
-      const mx = Math.max(0, Math.min(maskW - 1, Math.floor(normX * maskW)));
-      const conf = fgData[maskRow + mx];
-      const p = rowOffset + cx * 4;
-
-      if (conf < 0.28) {
-        rgba[p] = bgR;
-        rgba[p + 1] = bgG;
-        rgba[p + 2] = bgB;
-      } else if (conf < 0.48) {
-        const alpha = (conf - 0.28) / 0.2;
-        rgba[p] = Math.round(rgba[p] * alpha + bgR * (1 - alpha));
-        rgba[p + 1] = Math.round(rgba[p + 1] * alpha + bgG * (1 - alpha));
-        rgba[p + 2] = Math.round(rgba[p + 2] * alpha + bgB * (1 - alpha));
-      }
-      rgba[p + 3] = 255;
-    }
-  }
-
-  outCtx.putImageData(imgData, 0, 0);
-
-  return {
-    cropCanvas: out,
-    cropCtx: outCtx,
-    contentRect: { dx, dy, dw, dh },
-    normalizedBox: {
-      x: fx0 / frameW,
-      y: fy0 / frameH,
-      width: bw / frameW,
-      height: bh / frameH,
-    },
-    segmented: true,
-  };
-}
-
-/**
- * Segmenta la silueta exacta del objeto con InteractiveSegmenterLegacy (`magic_touch.tflite`),
- * reutilizando la máscara cuando el encuadre es estable para ahorrar GPU/CPU.
- */
-function segmentSilhouetteToCanvas(
-  segmenter,
-  frameCanvas,
-  frameW,
-  frameH,
-  detectionBox = null,
-  { reuseMask = false } = {}
-) {
-  if (!segmenter) return null;
-
-  const now = Date.now();
-  const frameThumb = reuseMask
-    ? computeFastMaskThumb(frameCanvas, frameW, frameH)
-    : null;
-  if (reuseMask) {
-    liveSegSeq = (liveSegSeq + 1) % 100000;
-  }
-
-  if (
-    reuseMask &&
-    lastSegMaskState &&
-    lastSegMaskState.frameWidth === frameW &&
-    lastSegMaskState.frameHeight === frameH
-  ) {
-    const ageMs = now - lastSegMaskState.timestamp;
-    const bothHaveBoxes = Boolean(detectionBox && lastSegMaskState.box);
-    const neitherHasBox = !detectionBox && !lastSegMaskState.box;
-    const thumbDiff = computeThumbDiff(frameThumb, lastSegMaskState.lumaThumb);
-
-    const stableWithBox =
-      bothHaveBoxes &&
-      isBoxSimilar(detectionBox, lastSegMaskState.box, frameW, frameH) &&
-      thumbDiff <= 10.5 &&
-      ageMs < 1100;
-
-    const stableCenterOnly =
-      neitherHasBox &&
-      thumbDiff <= 6.8 &&
-      ageMs < 700 &&
-      liveSegSeq % 2 === 0;
-
-    if (stableWithBox || stableCenterOnly) {
-      const reused = applyForegroundMaskToFrame(
-        lastSegMaskState.fgData,
-        lastSegMaskState.maskW,
-        lastSegMaskState.maskH,
-        frameCanvas,
-        frameW,
-        frameH,
-        detectionBox || lastSegMaskState.box
-      );
-      if (reused) return reused;
-    }
-  }
-
-  const anchorX = detectionBox
-    ? (detectionBox.originX + detectionBox.width / 2) / frameW
-    : 0.5;
-  const anchorY = detectionBox
-    ? (detectionBox.originY + detectionBox.height / 2) / frameH
-    : 0.5;
-
-  const keypoint = {
-    x: Math.max(0.05, Math.min(0.95, anchorX)),
-    y: Math.max(0.05, Math.min(0.95, anchorY)),
-  };
-
-  let segResult = null;
-  try {
-    segResult = segmenter.segment(frameCanvas, { keypoint });
-    const masks = segResult?.confidenceMasks;
-    if (!Array.isArray(masks) || masks.length === 0) {
-      return null;
-    }
-
-    const maskW = masks[0].width;
-    const maskH = masks[0].height;
-    if (!maskW || !maskH) return null;
-
-    const kpMx = Math.max(
-      0,
-      Math.min(maskW - 1, Math.round(keypoint.x * (maskW - 1)))
-    );
-    const kpMy = Math.max(
-      0,
-      Math.min(maskH - 1, Math.round(keypoint.y * (maskH - 1)))
-    );
-    const kpIdx = kpMy * maskW + kpMx;
-
-    let rawFgData = null;
-    if (masks.length === 1) {
-      rawFgData = masks[0].getAsFloat32Array();
-    } else {
-      const m0 = masks[0].getAsFloat32Array();
-      const m1 = masks[1].getAsFloat32Array();
-      rawFgData = m1[kpIdx] >= m0[kpIdx] ? m1 : m0;
-    }
-
-    const applied = applyForegroundMaskToFrame(
-      rawFgData,
-      maskW,
-      maskH,
-      frameCanvas,
-      frameW,
-      frameH,
-      detectionBox
-    );
-
-    if (applied && reuseMask) {
-      const reuseArr =
-        lastSegMaskState && lastSegMaskState.fgData.length === rawFgData.length
-          ? lastSegMaskState.fgData
-          : new Float32Array(rawFgData.length);
-      reuseArr.set(rawFgData);
-      const savedThumb =
-        lastSegMaskState?.lumaThumb || new Uint8Array(256);
-      if (frameThumb) savedThumb.set(frameThumb);
-
-      lastSegMaskState = {
-        fgData: reuseArr,
-        maskW,
-        maskH,
-        box: detectionBox ? { ...detectionBox } : null,
-        lumaThumb: savedThumb,
-        frameWidth: frameW,
-        frameHeight: frameH,
-        timestamp: now,
-      };
-    }
-
-    return applied;
-  } catch {
-    return null;
-  } finally {
-    try {
-      segResult?.close?.();
-    } catch {
-      // Ignorar
-    }
-  }
-}
-
-/**
- * Pipeline unificado de aislamiento visual: ObjectDetector -> InteractiveSegmenterLegacy (#808080)
- * -> fallback limpio al 60% central con letterboxing directo sobre 224x224.
- */
-function isolateProductCropFromFrame(
-  detector,
-  segmenter,
-  frame,
-  { reuseMask = false } = {}
-) {
-  let primaryDetection = null;
-  if (detector) {
-    let detResult = null;
-    try {
-      detResult = detector.detect(frame.canvas);
-      primaryDetection = pickPrimaryObjectDetection(
-        detResult?.detections,
-        frame.width,
-        frame.height
-      );
-    } catch {
-      primaryDetection = null;
-    } finally {
-      try {
-        detResult?.close?.();
-      } catch {
-        // Ignorar
-      }
-    }
-  }
-
-  const isolatedByDetector = Boolean(primaryDetection?.boundingBox);
-  const segCropped = segmentSilhouetteToCanvas(
-    segmenter,
-    frame.canvas,
-    frame.width,
-    frame.height,
-    primaryDetection?.boundingBox || null,
-    { reuseMask }
-  );
-
-  if (segCropped) {
-    return {
-      ...segCropped,
-      isolatedByDetector,
-    };
-  }
-
-  if (isolatedByDetector) {
-    const detCrop = cropBoundingBoxToCanvas(
-      frame.canvas,
-      primaryDetection.boundingBox,
-      frame.width,
-      frame.height
-    );
-    return {
-      ...detCrop,
-      isolatedByDetector: true,
-      segmented: false,
-    };
-  }
-
-  const centerCrop = cropCenterFallbackToCanvas(
-    frame.canvas,
-    frame.width,
-    frame.height,
-    0.6
-  );
-  return {
-    ...centerCrop,
-    isolatedByDetector: false,
-    segmented: false,
-  };
-}
-
-/**
- * Calcula nitidez mediante operador Sobel 3x3 y estabilidad temporal con buffers tipados Zero-GC.
+ * Calcula nitidez mediante operador Sobel 3x3 y estabilidad temporal (Zero-GC ping-pong)
+ * directamente sobre `cropCanvas` (224x224).
  */
 export function analyzeCropFocusAndStability(
-  sourceCanvas,
-  prevGrayRef = null,
-  stabilityCanvas = null
+  cropCanvasEl,
+  prevGrayRef = null
 ) {
-  if (!sourceCanvas) return null;
-
+  if (!cropCanvasEl) return null;
   const totalPixels = SOBEL_PIXELS;
 
-  // 1. Estabilidad temporal sobre ROI fijo del frame (ping-pong Zero-GC)
-  const motionSrc = stabilityCanvas || sourceCanvas;
+  // 1. Estabilidad temporal sobre el ROI central
   const { ctx: mCtx } = getMotionCanvasAndCtx();
-  const mw = motionSrc.width || SOBEL_ROI_SIZE;
-  const mh = motionSrc.height || SOBEL_ROI_SIZE;
-  const side = Math.min(mw, mh) * 0.6;
-  const sx = Math.max(0, (mw - side) / 2);
-  const sy = Math.max(0, (mh - side) / 2);
-  mCtx.drawImage(
-    motionSrc,
-    sx,
-    sy,
-    Math.max(16, side),
-    Math.max(16, side),
-    0,
-    0,
-    SOBEL_ROI_SIZE,
-    SOBEL_ROI_SIZE
-  );
-
-  const motionPixels = mCtx.getImageData(
-    0,
-    0,
-    SOBEL_ROI_SIZE,
-    SOBEL_ROI_SIZE
-  ).data;
   const currentMotionGray = useMotionBufA ? motionGrayBufA : motionGrayBufB;
   useMotionBufA = !useMotionBufA;
 
-  let motionSum = 0;
-  const prevGray = prevGrayRef?.current || null;
+  let motionDiff = 999;
+  if (mCtx) {
+    mCtx.drawImage(cropCanvasEl, 0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
+    const motionPixels = mCtx.getImageData(
+      0,
+      0,
+      SOBEL_ROI_SIZE,
+      SOBEL_ROI_SIZE
+    ).data;
 
-  for (let i = 0; i < totalPixels; i++) {
-    const p = i * 4;
-    const luma =
-      (motionPixels[p] * 77 +
-        motionPixels[p + 1] * 150 +
-        motionPixels[p + 2] * 29) >>
-      8;
-    currentMotionGray[i] = luma;
+    let motionSum = 0;
+    const prevGray = prevGrayRef?.current || null;
+    for (let i = 0; i < totalPixels; i++) {
+      const p = i * 4;
+      const luma =
+        (motionPixels[p] * 77 +
+          motionPixels[p + 1] * 150 +
+          motionPixels[p + 2] * 29) >>
+        8;
+      currentMotionGray[i] = luma;
+      if (prevGray && prevGray.length === totalPixels) {
+        motionSum += Math.abs(luma - prevGray[i]);
+      }
+    }
+    if (prevGrayRef) {
+      prevGrayRef.current = currentMotionGray;
+    }
     if (prevGray && prevGray.length === totalPixels) {
-      motionSum += Math.abs(luma - prevGray[i]);
+      motionDiff = motionSum / totalPixels;
     }
   }
 
-  if (prevGrayRef) {
-    prevGrayRef.current = currentMotionGray;
-  }
-
-  const motionDiff =
-    prevGray && prevGray.length === totalPixels ? motionSum / totalPixels : 999;
-
-  // 2. Nitidez Sobel 3x3 sobre el recorte real del producto (Zero-GC)
-  const { ctx } = getFocusCanvasAndCtx();
-  ctx.drawImage(sourceCanvas, 0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
-
-  const { data } = ctx.getImageData(0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
-  for (let i = 0; i < totalPixels; i++) {
-    const p = i * 4;
-    focusGrayBuf[i] =
-      (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
-  }
-
-  let edgeSum = 0;
-  let edgeCount = 0;
-  for (let y = 1; y < SOBEL_ROI_SIZE - 1; y++) {
-    const rowOffset = y * SOBEL_ROI_SIZE;
-    for (let x = 1; x < SOBEL_ROI_SIZE - 1; x++) {
-      const idx = rowOffset + x;
-      const gx =
-        -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] +
-        focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] -
-        2 * focusGrayBuf[idx - 1] +
-        2 * focusGrayBuf[idx + 1] -
-        focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
-        focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
-
-      const gy =
-        -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] -
-        2 * focusGrayBuf[idx - SOBEL_ROI_SIZE] -
-        focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] +
-        focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
-        2 * focusGrayBuf[idx + SOBEL_ROI_SIZE] +
-        focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
-
-      edgeSum += (Math.abs(gx) + Math.abs(gy)) * 0.125;
-      edgeCount++;
+  // 2. Nitidez Sobel 3x3 sobre la misma vista 64x64
+  const { ctx: fCtx } = getFocusCanvasAndCtx();
+  let edgeScore = 0;
+  if (fCtx) {
+    fCtx.drawImage(cropCanvasEl, 0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
+    const { data } = fCtx.getImageData(0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
+    for (let i = 0; i < totalPixels; i++) {
+      const p = i * 4;
+      focusGrayBuf[i] =
+        (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
     }
-  }
 
-  const edgeScore = edgeCount > 0 ? edgeSum / edgeCount : 0;
+    let edgeSum = 0;
+    let edgeCount = 0;
+    for (let y = 1; y < SOBEL_ROI_SIZE - 1; y++) {
+      const rowOffset = y * SOBEL_ROI_SIZE;
+      for (let x = 1; x < SOBEL_ROI_SIZE - 1; x++) {
+        const idx = rowOffset + x;
+        const gx =
+          -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] +
+          focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] -
+          2 * focusGrayBuf[idx - 1] +
+          2 * focusGrayBuf[idx + 1] -
+          focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
+          focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
+
+        const gy =
+          -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] -
+          2 * focusGrayBuf[idx - SOBEL_ROI_SIZE] -
+          focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] +
+          focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
+          2 * focusGrayBuf[idx + SOBEL_ROI_SIZE] +
+          focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
+
+        edgeSum += (Math.abs(gx) + Math.abs(gy)) * 0.125;
+        edgeCount++;
+      }
+    }
+    edgeScore = edgeCount > 0 ? edgeSum / edgeCount : 0;
+  }
 
   return {
     edgeScore,
@@ -1165,12 +532,12 @@ export function analyzeCropFocusAndStability(
   };
 }
 
-function extractEmbeddingVector(embedder, canvasEl) {
+function extractEmbeddingFloat32(embedder, canvasEl) {
   let embResult = null;
   try {
     embResult = embedder.embed(canvasEl);
     const raw = embResult?.embeddings?.[0]?.floatEmbedding;
-    return Array.isArray(raw) && raw.length > 0 ? l2Normalize(raw) : null;
+    return toNormalizedFloat32Array(raw);
   } finally {
     try {
       embResult?.close?.();
@@ -1181,87 +548,32 @@ function extractEmbeddingVector(embedder, canvasEl) {
 }
 
 /**
- * Aplica `preprocessFrameForVision(imageData)` directamente sobre `cropCanvas` (224x224)
- * y extrae el vector MobileNetV3 + descriptor estructural/cromático (bordes + H/S).
+ * Un único `getImageData` sobre `cropCanvas` (224x224) + supresión suave de esquinas si hay máscara
+ * + normalización proporcional RGB + vector MobileNetV3 Float32Array + descriptor 64D.
  */
-function preprocessAndExtractLiveFeatures(embedder, cropCanvasEl, cropCtxEl) {
+function preprocessAndExtractLiveFeatures(
+  embedder,
+  cropCanvasEl,
+  cropCtxEl,
+  { saliencyInfo = null } = {}
+) {
   const imgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  if (saliencyInfo && !saliencyInfo.isLowSaliency) {
+    suppressResidualBackground(imgData, saliencyInfo);
+  }
   const prep = preprocessFrameForVision(imgData, {
-    ignoreNeutralBg: true,
+    ignoreNeutralBg: false,
     computeStructural: true,
   });
   cropCtxEl.putImageData(prep.imageData, 0, 0);
-  const vector = extractEmbeddingVector(embedder, cropCanvasEl);
+  const vectorF32 = extractEmbeddingFloat32(embedder, cropCanvasEl);
   return {
-    vector,
+    vectorF32,
     structuralVector: prep.structuralVector,
-    cropLuminance: prep.avgLuminance,
+    avgLuminance: prep.avgLuminance,
     isLowLight: prep.isLowLight,
-  };
-}
-
-/**
- * Extrae para un lado capturado en `Aprender` / `Almacén`:
- * - Miniatura limpia natural (antes de Z-Score)
- * - Embedding principal normalizado (`preprocessFrameForVision`) + `structural_vec` (bordes + H/S)
- * - 2 variantes sintéticas de iluminación en memoria ('dark' sombra y 'bright' sobreexposición),
- *   cada una pasada por la misma función `preprocessFrameForVision`, sin pedir fotos extra.
- */
-function extractAugmentedReferenceBundle(embedder, cropCanvasEl, cropCtxEl) {
-  const thumb = encodeThumbFromCanvas(cropCanvasEl);
-  const rawCropImgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
-  const {
-    canvas: varCanvas,
-    ctx: varCtx,
-    variantImgData,
-    rawSnapshotImgData,
-  } = getVariantCanvasAndCtx();
-
-  // Guardar copia limpia del recorte antes de preprocesar in-place para derivar variantes dark/bright
-  if (rawSnapshotImgData) {
-    rawSnapshotImgData.data.set(rawCropImgData.data);
-  }
-
-  // 1. Embedding principal tras preprocesamiento invariante a luz
-  const mainPrep = preprocessFrameForVision(rawCropImgData, {
-    ignoreNeutralBg: true,
-    computeStructural: true,
-  });
-  cropCtxEl.putImageData(mainPrep.imageData, 0, 0);
-  const primaryVector = extractEmbeddingVector(embedder, cropCanvasEl);
-  if (!primaryVector) return null;
-
-  // 2. Generar 2 variantes sintéticas de exposición en memoria (sombra y alta luz)
-  const lightEmbeddings = [];
-  if (varCtx && variantImgData && rawSnapshotImgData) {
-    for (const variant of ['dark', 'bright']) {
-      try {
-        applySyntheticExposureVariant(
-          rawSnapshotImgData,
-          variantImgData,
-          variant,
-          { ignoreNeutralBg: true }
-        );
-        preprocessFrameForVision(variantImgData, {
-          ignoreNeutralBg: true,
-          computeStructural: false,
-        });
-        varCtx.putImageData(variantImgData, 0, 0);
-        const variantVec = extractEmbeddingVector(embedder, varCanvas);
-        if (variantVec) {
-          lightEmbeddings.push(variantVec);
-        }
-      } catch {
-        // Mantener vector principal si una variante falla
-      }
-    }
-  }
-
-  return {
-    embedding: primaryVector,
-    light_embeddings: lightEmbeddings,
-    structural_vec: mainPrep.structuralVector || null,
-    thumb,
+    thresholdDelta: prep.thresholdDelta,
+    edgeEnergy: prep.edgeEnergy,
   };
 }
 
@@ -1278,35 +590,125 @@ function encodeThumbFromCanvas(canvasEl) {
 }
 
 /**
- * Extrae el embedding visual (original normalizado + 2 variantes sintéticas de luz + descriptor estructural)
- * de una foto o toma aislada sin fondo.
+ * Extrae para un lado capturado en `Aprender` / `Almacén`:
+ * - Miniatura WebP natural (recortada pero sin atenuar esquinas ni normalizar brillo)
+ * - Supresión suave de esquinas de fondo + embedding principal normalizado + `structural_vec` 64D
+ * - 2 variantes sintéticas de exposición ('dark' sombra y 'bright' alta luz) sobre el mismo recorte
  */
-export async function extractProductReferenceFromSource(
-  sourceEl,
-  { angle = 'Frontal (0°)' } = {}
+function extractAugmentedReferenceBundle(
+  embedder,
+  cropCanvasEl,
+  cropCtxEl,
+  { saliencyInfo = null } = {}
 ) {
-  const frame = drawSourceToFrameCanvas(sourceEl);
-  if (!frame) return null;
+  const thumb = encodeThumbFromCanvas(cropCanvasEl);
+  const rawCropImgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  if (saliencyInfo && !saliencyInfo.isLowSaliency) {
+    suppressResidualBackground(rawCropImgData, saliencyInfo);
+  }
 
-  const [detector, embedder, segmenter] = await Promise.all([
-    getObjectDetector(),
-    getImageEmbedder(),
-    getSegmenter(),
-  ]);
+  const {
+    canvas: varCanvas,
+    ctx: varCtx,
+    variantImgData,
+    rawSnapshotImgData,
+  } = getVariantCanvasAndCtx();
 
+  if (rawSnapshotImgData) {
+    rawSnapshotImgData.data.set(rawCropImgData.data);
+  }
+
+  const mainPrep = preprocessFrameForVision(rawCropImgData, {
+    ignoreNeutralBg: false,
+    computeStructural: true,
+  });
+  cropCtxEl.putImageData(mainPrep.imageData, 0, 0);
+
+  const primaryF32 = extractEmbeddingFloat32(embedder, cropCanvasEl);
+  if (!primaryF32) return null;
+  const primaryVector = l2Normalize(primaryF32);
+
+  const lightEmbeddings = [];
+  if (varCtx && variantImgData && rawSnapshotImgData) {
+    for (const variant of ['dark', 'bright']) {
+      try {
+        applySyntheticExposureVariant(
+          rawSnapshotImgData,
+          variantImgData,
+          variant,
+          { ignoreNeutralBg: false }
+        );
+        preprocessFrameForVision(variantImgData, {
+          ignoreNeutralBg: false,
+          computeStructural: false,
+        });
+        varCtx.putImageData(variantImgData, 0, 0);
+        const variantF32 = extractEmbeddingFloat32(embedder, varCanvas);
+        if (variantF32) {
+          lightEmbeddings.push(l2Normalize(variantF32));
+        }
+      } catch {
+        // Conservar vector principal si falla alguna variante
+      }
+    }
+  }
+
+  return {
+    embedding: primaryVector,
+    light_embeddings: lightEmbeddings,
+    structural_vec: mainPrep.structuralVector
+      ? Array.from(mainPrep.structuralVector, (v) => Math.round(v * 1e4) / 1e4)
+      : null,
+    thumb,
+    avgLuminance: mainPrep.avgLuminance,
+    isLowLight: mainPrep.isLowLight,
+  };
+}
+
+/**
+ * Construye una muestra visual (auto-recorte por saliencia o encuadre completo)
+ * conservando `_fullFrameThumb` en RAM para permitir alternar recorte/completo sin recapturar.
+ */
+async function buildReferenceSampleFromSource(
+  sourceEl,
+  { angle = 'Frontal (0°)', cropMode = 'auto', existingFullThumb = null } = {}
+) {
+  const fullSnap = cropGuidedRoiToCanvas(sourceEl, {
+    roiRatio: 1.0,
+    targetPair: getFullSnapshotCanvasAndCtx(),
+  });
+  if (!fullSnap) return null;
+
+  const fullFrameThumb =
+    existingFullThumb || encodeThumbFromCanvas(fullSnap.cropCanvas);
+
+  const embedder = await getImageEmbedder();
   if (!embedder) return null;
 
-  const cropped = isolateProductCropFromFrame(detector, segmenter, frame, {
-    reuseMask: false,
-  });
+  const { canvas: cCanvas, ctx: cCtx } = getCropCanvasAndCtx();
+  if (!cCtx) return null;
+
+  let saliencyInfo = null;
+  let autoCroppedFlag = false;
+
+  if (cropMode === 'full') {
+    cCtx.drawImage(fullSnap.cropCanvas, 0, 0, CROP_SIZE, CROP_SIZE);
+  } else {
+    const autoRes = autoCropFocusedObject(sourceEl, {
+      outCanvas: cCanvas,
+      outCtx: cCtx,
+      applyNeutralSuppression: false,
+    });
+    if (!autoRes) return null;
+    saliencyInfo = autoRes.saliencyInfo;
+    autoCroppedFlag = !autoRes.isLowSaliency;
+  }
 
   let bundle = null;
   try {
-    bundle = extractAugmentedReferenceBundle(
-      embedder,
-      cropped.cropCanvas,
-      cropped.cropCtx
-    );
+    bundle = extractAugmentedReferenceBundle(embedder, cCanvas, cCtx, {
+      saliencyInfo,
+    });
   } catch (err) {
     if (import.meta.env.DEV) {
       console.warn('[VIZO][Vision] Error extrayendo embedding:', err);
@@ -1323,202 +725,362 @@ export async function extractProductReferenceFromSource(
     light_embeddings: bundle.light_embeddings,
     ...(bundle.structural_vec ? { structural_vec: bundle.structural_vec } : {}),
     thumb: bundle.thumb,
-    isolated: cropped.isolatedByDetector,
-    segmented: cropped.segmented,
+    isolated: autoCroppedFlag,
+    segmented: false,
+    _cropMode: cropMode === 'full' ? 'full' : 'auto',
+    _fullFrameThumb: fullFrameThumb,
     created_at: new Date().toISOString(),
   };
 }
 
 /**
- * Analiza un frame de <video> o <img> en vivo:
- * 1) Aísla silueta directamente sobre el canvas preasignado 224x224 (#808080).
- * 2) Aplica `preprocessFrameForVision` (gamma adaptativa + Z-Score RGB + bordes/cromaticidad H/S).
- * 3) Calcula similitud coseno contra anclas base, variantes sintéticas de luz y adaptativos,
- *    combinando peso estructural/cromático y bono OCR en zona intermedia.
- * 4) Ajusta umbral en -0.03 automáticamente si Y_avg < 75 (penumbra).
+ * Extrae una muestra visual completa desde una imagen subida o video (auto-recorte activado).
+ */
+export async function extractProductReferenceFromSource(
+  sourceEl,
+  { angle = 'Frontal (0°)', cropMode = 'auto' } = {}
+) {
+  return buildReferenceSampleFromSource(sourceEl, { angle, cropMode });
+}
+
+/**
+ * Recalcula embeddings, variantes sintéticas de luz y miniatura al alternar
+ * entre 'auto' (saliencia) y 'full' (encuadre completo) sin volver a tomar la foto.
+ */
+export async function rebuildReferenceSampleFromSnapshot(
+  fullFrameDataUrl,
+  { angleLabel = 'Frontal (0°)', cropMode = 'auto' } = {}
+) {
+  if (!fullFrameDataUrl || typeof Image === 'undefined') return null;
+
+  const img = new Image();
+  img.src = fullFrameDataUrl;
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = reject;
+  });
+
+  return buildReferenceSampleFromSource(img, {
+    angle: angleLabel,
+    cropMode,
+    existingFullThumb: fullFrameDataUrl,
+  });
+}
+
+/**
+ * Pipeline híbrido en vivo (<40 ms):
+ * - Nivel 1 determinista: `BarcodeDetector` nativo con búsqueda O(1) en `barcodeMap` del catálogo.
+ *   Si encuentra un SKU registrado, retorna de inmediato con confianza 0.99 sin invocar TFLite.
+ *   Si decodifica un código no registrado en el catálogo, lo reporta en `unregisteredBarcode`.
+ * - Nivel 2 visual: MobileNetV3-Small sobre ROI cuadrado calibrado (`GUIDED_ROI_RATIO = 0.62`),
+ *   LUT proporcional preservadora de matiz RGB, `dotProductFloat32` Zero-GC (`0.82 * visual +
+ *   0.18 * structural`), bono OCR en banda intermedia y ajuste `-0.03` si `Y_avg < 75`.
+ */
+function scoreCompiledCatalog(
+  compiledIndex,
+  liveVectorF32,
+  liveStructuralF32,
+  ocrTokens,
+  effectiveThreshold
+) {
+  const hasOcr = Array.isArray(ocrTokens) && ocrTokens.length > 0;
+  let bestProduct = null;
+  let bestScore = 0;
+  let bestRawScore = 0;
+  let bestOcrBoosted = false;
+
+  for (let eIdx = 0; eIdx < compiledIndex.entries.length; eIdx += 1) {
+    const entry = compiledIndex.entries[eIdx];
+    const refVectors = entry.refVectors;
+    let maxVisualSim = 0;
+
+    for (let i = 0; i < refVectors.length; i += 1) {
+      const sim = dotProductFloat32(liveVectorF32, refVectors[i]);
+      if (sim > maxVisualSim) maxVisualSim = sim;
+    }
+
+    let combinedVisual = maxVisualSim;
+    if (liveStructuralF32 && entry.structVectors.length > 0) {
+      let maxStructSim = 0;
+      for (let i = 0; i < entry.structVectors.length; i += 1) {
+        const sSim = dotProductFloat32(liveStructuralF32, entry.structVectors[i]);
+        if (sSim > maxStructSim) maxStructSim = sSim;
+      }
+      if (maxStructSim > 0) {
+        combinedVisual =
+          VISUAL_BLEND_WEIGHT * maxVisualSim +
+          STRUCTURAL_BLEND_WEIGHT * maxStructSim;
+      }
+    }
+
+    let finalScore = combinedVisual;
+    let ocrBoosted = false;
+    if (
+      hasOcr &&
+      entry.ocrTokenSet.size > 0 &&
+      combinedVisual >= OCR_INTERMEDIATE_MIN &&
+      combinedVisual <= OCR_INTERMEDIATE_MAX
+    ) {
+      let matches = 0;
+      for (let t = 0; t < ocrTokens.length; t += 1) {
+        const tok = ocrTokens[t];
+        if (tok && entry.ocrTokenSet.has(tok)) {
+          matches += 1;
+          if (matches >= 2) break;
+        }
+      }
+      if (matches > 0) {
+        const bonus =
+          matches >= 2
+            ? OCR_CONFIDENCE_BONUS
+            : Math.round(OCR_CONFIDENCE_BONUS * 0.7 * 100) / 100;
+        finalScore = Math.min(0.99, combinedVisual + bonus);
+        ocrBoosted = true;
+      }
+    }
+
+    if (finalScore > bestScore) {
+      bestScore = finalScore;
+      bestRawScore = combinedVisual;
+      bestProduct = entry.product;
+      bestOcrBoosted = ocrBoosted;
+    }
+  }
+
+  const matchedProduct =
+    bestProduct && bestScore >= effectiveThreshold ? bestProduct : null;
+
+  return {
+    matchedProduct,
+    bestScore,
+    bestRawScore,
+    bestOcrBoosted,
+  };
+}
+
+/**
+ * Pipeline híbrido simétrico en vivo:
+ * - Nivel 1 determinista: `BarcodeDetector` nativo con búsqueda O(1) en `barcodeMap`.
+ * - Nivel 2 Pasada 1: Auto-Recorte Inteligente por Saliencia (`autoCropFocusedObject`)
+ *   + supresión suave de esquinas + LUT proporcional + MobileNetV3 (`0.82 * visual + 0.18 * structural`).
+ * - Nivel 2 Pasada 2 (fallback rápido): Si la saliencia es baja o no hubo match y el auto-recorte
+ *   fue estrecho (<80%), evalúa el recorte central fijo (`FALLBACK_ROI_RATIO = 0.68`) y conserva la mejor similitud.
  */
 export async function analyzeFrameForProduct(
   videoElement,
   catalogProducts = [],
   { ocrTokens = [] } = {}
 ) {
-  const emptyResult = {
-    bestMatch: null,
-    boundingBox: null,
-    visualScore: 0,
-    hybridScore: 0,
-    confidence: 0,
-    ocrMatched: false,
-    needsOcrAssist: false,
-    liveEmbedding: null,
-    avgLuminance: 128,
-    isLowLight: false,
-    effectiveThreshold: IDENTIFY_THRESHOLD,
-  };
-
-  const frame = drawSourceToFrameCanvas(videoElement);
-  if (!frame) return emptyResult;
-
-  const avgLuminance = frame.avgLuminance;
-  const isLowLight = avgLuminance < LOW_LIGHT_LUMA_THRESHOLD;
-  const effectiveThreshold = isLowLight
-    ? IDENTIFY_THRESHOLD - LOW_LIGHT_THRESHOLD_DELTA
-    : IDENTIFY_THRESHOLD;
-
-  const [detector, embedder, segmenter] = await Promise.all([
-    getObjectDetector(),
-    getImageEmbedder(),
-    getSegmenter(),
-  ]);
-
-  if (!embedder) {
+  if (!videoElement) {
     return {
-      ...emptyResult,
-      avgLuminance,
-      isLowLight,
-      effectiveThreshold,
+      matchedProduct: null,
+      confidence: 0,
+      boundingBox: null,
+      isAutoCropped: false,
+      matchSource: null,
+      detectedBarcode: null,
+      unregisteredBarcode: null,
+      liveEmbedding: null,
+      ocrBoosted: false,
+      avgLuminance: 128,
+      isLowLight: false,
+      effectiveThreshold: IDENTIFY_THRESHOLD,
     };
   }
 
-  const cropped = isolateProductCropFromFrame(detector, segmenter, frame, {
-    reuseMask: true,
+  const compiledIndex = buildCatalogVisionIndex(catalogProducts);
+
+  // 1) Nivel 1: Lectura nativa ultrarrápida de código de barras / QR
+  const barcodeHit = await detectBarcodeInSource(videoElement);
+  if (barcodeHit) {
+    const skuMatch = compiledIndex.barcodeMap.get(barcodeHit.normalized) || null;
+    if (skuMatch) {
+      const box = {
+        originX: (1 - GUIDED_ROI_RATIO) * 0.5,
+        originY: (1 - GUIDED_ROI_RATIO) * 0.5,
+        width: GUIDED_ROI_RATIO,
+        height: GUIDED_ROI_RATIO,
+      };
+      return {
+        matchedProduct: skuMatch,
+        confidence: 0.99,
+        rawVisualScore: 0.99,
+        boundingBox: box,
+        isAutoCropped: false,
+        matchSource: 'barcode',
+        detectedBarcode: barcodeHit,
+        unregisteredBarcode: null,
+        liveEmbedding: null,
+        ocrBoosted: false,
+        avgLuminance: 128,
+        isLowLight: false,
+        effectiveThreshold: IDENTIFY_THRESHOLD,
+      };
+    }
+  }
+
+  // 2) Nivel 2 Pasada 1: Auto-recorte por saliencia en canvas preasignado 224x224
+  const { canvas: cCanvas, ctx: cCtx } = getCropCanvasAndCtx();
+  const autoRes = autoCropFocusedObject(videoElement, {
+    outCanvas: cCanvas,
+    outCtx: cCtx,
+    applyNeutralSuppression: false,
   });
-  const displayBox =
-    cropped.isolatedByDetector || cropped.segmented
-      ? cropped.normalizedBox
-      : null;
 
-  if (!Array.isArray(catalogProducts) || catalogProducts.length === 0) {
+  if (!autoRes) {
     return {
-      ...emptyResult,
-      boundingBox: displayBox,
-      avgLuminance,
-      isLowLight,
-      effectiveThreshold,
+      matchedProduct: null,
+      confidence: 0,
+      boundingBox: null,
+      isAutoCropped: false,
+      matchSource: null,
+      detectedBarcode: null,
+      unregisteredBarcode: barcodeHit || null,
+      liveEmbedding: null,
+      ocrBoosted: false,
+      avgLuminance: 128,
+      isLowLight: false,
+      effectiveThreshold: IDENTIFY_THRESHOLD,
     };
   }
 
-  let liveVector = null;
-  let liveStructuralVec = null;
+  const embedder = await getImageEmbedder();
+  if (!embedder || compiledIndex.entries.length === 0) {
+    const quickImg = cCtx.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+    const avgLuma = computeAverageLuminance(quickImg, { stride: 8 });
+    return {
+      matchedProduct: null,
+      confidence: 0,
+      boundingBox: autoRes.normalizedSourceBox,
+      isAutoCropped: !autoRes.isLowSaliency,
+      matchSource: null,
+      detectedBarcode: null,
+      unregisteredBarcode: barcodeHit || null,
+      liveEmbedding: null,
+      ocrBoosted: false,
+      avgLuminance: avgLuma,
+      isLowLight: avgLuma < LOW_LIGHT_LUMA_THRESHOLD,
+      effectiveThreshold:
+        IDENTIFY_THRESHOLD +
+        (avgLuma < LOW_LIGHT_LUMA_THRESHOLD ? -LOW_LIGHT_THRESHOLD_DELTA : 0),
+    };
+  }
+
+  let pass1Features = null;
   try {
-    const liveFeatures = preprocessAndExtractLiveFeatures(
-      embedder,
-      cropped.cropCanvas,
-      cropped.cropCtx
-    );
-    liveVector = liveFeatures.vector;
-    liveStructuralVec = liveFeatures.structuralVector;
+    pass1Features = preprocessAndExtractLiveFeatures(embedder, cCanvas, cCtx, {
+      saliencyInfo: autoRes.saliencyInfo,
+    });
   } catch {
     return {
-      ...emptyResult,
-      boundingBox: displayBox,
-      avgLuminance,
-      isLowLight,
-      effectiveThreshold,
-    };
-  }
-
-  if (!liveVector) {
-    return {
-      ...emptyResult,
-      boundingBox: displayBox,
-      avgLuminance,
-      isLowLight,
-      effectiveThreshold,
-    };
-  }
-
-  let bestProduct = null;
-  let bestVisualScore = 0;
-  let bestHybridScore = 0;
-  let bestOcrMatched = false;
-  let topRawVisual = 0;
-
-  for (const product of catalogProducts) {
-    const refs = getProductReferenceEmbeddings(product);
-    if (refs.length === 0) continue;
-
-    let productMax = 0;
-    for (const refVec of refs) {
-      const sim = cosineSimilarity(liveVector, refVec);
-      if (sim > productMax) {
-        productMax = sim;
-      }
-    }
-
-    // Priorizar estructura de bordes + cromaticidad H/S cuando el producto tiene descriptores estructurales
-    let blendedVisual = productMax;
-    if (liveStructuralVec) {
-      const structRefs = getProductStructuralVectors(product);
-      if (structRefs.length > 0) {
-        let bestStructSim = 0;
-        for (const sVec of structRefs) {
-          const sSim = cosineSimilarity(liveStructuralVec, sVec);
-          if (sSim > bestStructSim) bestStructSim = sSim;
-        }
-        blendedVisual =
-          productMax * VISUAL_BLEND_WEIGHT +
-          bestStructSim * STRUCTURAL_BLEND_WEIGHT;
-      }
-    }
-
-    if (blendedVisual > topRawVisual) {
-      topRawVisual = blendedVisual;
-    }
-
-    let hybrid = blendedVisual;
-    let ocrMatched = false;
-
-    if (
-      Array.isArray(ocrTokens) &&
-      ocrTokens.length > 0 &&
-      blendedVisual >= OCR_INTERMEDIATE_MIN &&
-      blendedVisual <= OCR_INTERMEDIATE_MAX
-    ) {
-      const ocrRes = computeOcrMatchBonus(ocrTokens, product);
-      if (ocrRes.matched) {
-        hybrid = Math.min(1, blendedVisual + ocrRes.bonus);
-        ocrMatched = true;
-      }
-    }
-
-    if (hybrid > bestHybridScore) {
-      bestHybridScore = hybrid;
-      bestVisualScore = blendedVisual;
-      bestProduct = product;
-      bestOcrMatched = ocrMatched;
-    }
-  }
-
-  const needsOcrAssist =
-    topRawVisual >= OCR_INTERMEDIATE_MIN &&
-    topRawVisual <= OCR_INTERMEDIATE_MAX;
-
-  if (!bestProduct || bestHybridScore < effectiveThreshold) {
-    return {
-      bestMatch: null,
-      boundingBox: displayBox,
-      visualScore: topRawVisual,
-      hybridScore: bestHybridScore,
-      confidence: bestHybridScore,
-      ocrMatched: false,
-      needsOcrAssist,
+      matchedProduct: null,
+      confidence: 0,
+      boundingBox: autoRes.normalizedSourceBox,
+      isAutoCropped: !autoRes.isLowSaliency,
+      matchSource: null,
+      detectedBarcode: null,
+      unregisteredBarcode: barcodeHit || null,
       liveEmbedding: null,
-      avgLuminance,
-      isLowLight,
-      effectiveThreshold,
+      ocrBoosted: false,
+      avgLuminance: 128,
+      isLowLight: false,
+      effectiveThreshold: IDENTIFY_THRESHOLD,
     };
   }
+
+  if (!pass1Features?.vectorF32) {
+    return {
+      matchedProduct: null,
+      confidence: 0,
+      boundingBox: autoRes.normalizedSourceBox,
+      isAutoCropped: !autoRes.isLowSaliency,
+      matchSource: null,
+      detectedBarcode: null,
+      unregisteredBarcode: barcodeHit || null,
+      liveEmbedding: null,
+      ocrBoosted: false,
+      avgLuminance: pass1Features?.avgLuminance ?? 128,
+      isLowLight: Boolean(pass1Features?.isLowLight),
+      effectiveThreshold:
+        IDENTIFY_THRESHOLD + (pass1Features?.thresholdDelta || 0),
+    };
+  }
+
+  let effectiveThreshold = IDENTIFY_THRESHOLD + pass1Features.thresholdDelta;
+  let winner = scoreCompiledCatalog(
+    compiledIndex,
+    pass1Features.vectorF32,
+    pass1Features.structuralVector,
+    ocrTokens,
+    effectiveThreshold
+  );
+  let winningVectorF32 = pass1Features.vectorF32;
+  let avgLuminance = pass1Features.avgLuminance;
+  let isLowLight = pass1Features.isLowLight;
+  let winningBox = autoRes.normalizedSourceBox;
+  let usedAutoCrop = !autoRes.isLowSaliency;
+
+  // Pasada 2 rápida (marco central fijo 0.68) si baja saliencia o auto-recorte muy cerrado sin match
+  const shouldRunCentralFallback =
+    autoRes.isLowSaliency ||
+    (!winner.matchedProduct && autoRes.cropBox.width < 0.8);
+
+  if (shouldRunCentralFallback) {
+    const centralCrop = cropGuidedRoiToCanvas(videoElement, {
+      roiRatio: FALLBACK_ROI_RATIO,
+      targetPair: getFallbackCropCanvasAndCtx(),
+    });
+    if (centralCrop) {
+      try {
+        const pass2Features = preprocessAndExtractLiveFeatures(
+          embedder,
+          centralCrop.cropCanvas,
+          centralCrop.cropCtx
+        );
+        if (pass2Features?.vectorF32) {
+          const thr2 = IDENTIFY_THRESHOLD + pass2Features.thresholdDelta;
+          const res2 = scoreCompiledCatalog(
+            compiledIndex,
+            pass2Features.vectorF32,
+            pass2Features.structuralVector,
+            ocrTokens,
+            thr2
+          );
+          if (res2.bestScore > winner.bestScore) {
+            winner = res2;
+            winningVectorF32 = pass2Features.vectorF32;
+            effectiveThreshold = thr2;
+            avgLuminance = pass2Features.avgLuminance;
+            isLowLight = pass2Features.isLowLight;
+            winningBox = centralCrop.normalizedBox;
+            usedAutoCrop = false;
+          }
+        }
+      } catch {
+        // Conservar resultado de Pasada 1 si falla Pasada 2
+      }
+    }
+  }
+
+  const matched = winner.matchedProduct;
+  const shouldReturnLiveEmbedding =
+    matched !== null &&
+    winner.bestRawScore >= ADAPTIVE_MIN_SIM &&
+    winner.bestRawScore <= ADAPTIVE_MAX_SIM;
 
   return {
-    bestMatch: bestProduct,
-    boundingBox: displayBox,
-    visualScore: bestVisualScore,
-    hybridScore: bestHybridScore,
-    confidence: bestHybridScore,
-    ocrMatched: bestOcrMatched,
-    needsOcrAssist,
-    liveEmbedding: liveVector,
+    matchedProduct: matched,
+    confidence: winner.bestScore,
+    rawVisualScore: winner.bestRawScore,
+    boundingBox: winningBox,
+    isAutoCropped: usedAutoCrop,
+    matchSource: matched ? 'vision' : null,
+    detectedBarcode: null,
+    unregisteredBarcode: matched ? null : barcodeHit || null,
+    liveEmbedding: shouldReturnLiveEmbedding
+      ? l2Normalize(winningVectorF32)
+      : null,
+    ocrBoosted: matched ? winner.bestOcrBoosted : false,
     avgLuminance,
     isLowLight,
     effectiveThreshold,
@@ -1526,23 +1088,15 @@ export async function analyzeFrameForProduct(
 }
 
 /**
- * Helper simplificado de identificación directa.
+ * Alias de identificación directa.
  */
-export async function identifyProduct(
-  videoElement,
-  catalogProducts = [],
-  options = {}
-) {
-  const { bestMatch } = await analyzeFrameForProduct(
-    videoElement,
-    catalogProducts,
-    options
-  );
-  return bestMatch;
+export async function identifyProduct(sourceElement, catalogProducts = []) {
+  return analyzeFrameForProduct(sourceElement, catalogProducts);
 }
 
 /**
- * Evalúa si un frame en vivo cumple silueta/encuadre, Sobel 3x3, estabilidad y diferencia angular.
+ * Evalúa si un frame en vivo dentro del ROI 0.62 cumple Sobel 3x3, estabilidad temporal
+ * y novedad angular respecto a capturas anteriores (sin ObjectDetector ni Segmenter).
  */
 export async function evaluateCaptureCandidate(
   videoElement,
@@ -1556,8 +1110,10 @@ export async function evaluateCaptureCandidate(
     skipThumb = false,
   } = {}
 ) {
-  const frame = drawSourceToFrameCanvas(videoElement);
-  if (!frame) {
+  const cropped = cropGuidedRoiToCanvas(videoElement, {
+    roiRatio: GUIDED_ROI_RATIO,
+  });
+  if (!cropped) {
     return {
       status: 'no_frame',
       boundingBox: null,
@@ -1568,48 +1124,20 @@ export async function evaluateCaptureCandidate(
     };
   }
 
-  const avgLuminance = frame.avgLuminance;
+  const rawImg = cropped.cropCtx.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  const avgLuminance = computeAverageLuminance(rawImg, { stride: 8 });
   const isLowLight = avgLuminance < LOW_LIGHT_LUMA_THRESHOLD;
 
-  const [detector, embedder, segmenter] = await Promise.all([
-    getObjectDetector(),
-    getImageEmbedder(),
-    getSegmenter(),
-  ]);
+  const focusMetrics = analyzeCropFocusAndStability(
+    cropped.cropCanvas,
+    prevGrayRef
+  );
 
+  const embedder = await getImageEmbedder();
   if (!embedder) {
     return {
       status: 'loading',
-      boundingBox: null,
-      focusMetrics: null,
-      sample: null,
-      avgLuminance,
-      isLowLight,
-    };
-  }
-
-  const cropped = isolateProductCropFromFrame(detector, segmenter, frame, {
-    reuseMask: true,
-  });
-  const nb = cropped.normalizedBox;
-  const visibleBox =
-    cropped.isolatedByDetector || cropped.segmented ? nb : null;
-
-  if (
-    cropped.isolatedByDetector &&
-    (nb.width < 0.14 ||
-      nb.height < 0.14 ||
-      (nb.width > 0.96 && nb.height > 0.96))
-  ) {
-    const focusMetrics = analyzeCropFocusAndStability(
-      cropped.cropCanvas,
-      prevGrayRef,
-      frame.canvas
-    );
-    return {
-      status: 'bad_framing',
-      boundingBox: visibleBox,
-      isolatedByDetector: true,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       sample: null,
       avgLuminance,
@@ -1617,17 +1145,10 @@ export async function evaluateCaptureCandidate(
     };
   }
 
-  const focusMetrics = analyzeCropFocusAndStability(
-    cropped.cropCanvas,
-    prevGrayRef,
-    frame.canvas
-  );
-
   if (focusMetrics && !focusMetrics.isFocused) {
     return {
       status: 'unfocused',
-      boundingBox: visibleBox,
-      isolatedByDetector: cropped.isolatedByDetector,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       sample: null,
       avgLuminance,
@@ -1638,8 +1159,7 @@ export async function evaluateCaptureCandidate(
   if (focusMetrics && !focusMetrics.isSteady) {
     return {
       status: 'unstable',
-      boundingBox: visibleBox,
-      isolatedByDetector: cropped.isolatedByDetector,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       sample: null,
       avgLuminance,
@@ -1650,8 +1170,7 @@ export async function evaluateCaptureCandidate(
   if (skipEmbedding) {
     return {
       status: 'ready',
-      boundingBox: visibleBox,
-      isolatedByDetector: cropped.isolatedByDetector,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       vector: null,
       sample: null,
@@ -1660,29 +1179,28 @@ export async function evaluateCaptureCandidate(
     };
   }
 
-  let vector = null;
+  let vectorF32 = null;
   let bundle = null;
   try {
     if (skipThumb) {
-      const liveFeatures = preprocessAndExtractLiveFeatures(
+      const features = preprocessAndExtractLiveFeatures(
         embedder,
         cropped.cropCanvas,
         cropped.cropCtx
       );
-      vector = liveFeatures.vector;
+      vectorF32 = features.vectorF32;
     } else {
       bundle = extractAugmentedReferenceBundle(
         embedder,
         cropped.cropCanvas,
         cropped.cropCtx
       );
-      vector = bundle?.embedding || null;
+      vectorF32 = bundle?.embedding ? toNormalizedFloat32Array(bundle.embedding) : null;
     }
   } catch {
     return {
       status: 'no_object',
-      boundingBox: visibleBox,
-      isolatedByDetector: cropped.isolatedByDetector,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       sample: null,
       avgLuminance,
@@ -1690,11 +1208,10 @@ export async function evaluateCaptureCandidate(
     };
   }
 
-  if (!vector) {
+  if (!vectorF32) {
     return {
       status: 'no_object',
-      boundingBox: visibleBox,
-      isolatedByDetector: cropped.isolatedByDetector,
+      boundingBox: cropped.normalizedBox,
       focusMetrics,
       sample: null,
       avgLuminance,
@@ -1709,17 +1226,17 @@ export async function evaluateCaptureCandidate(
   ) {
     let highestSim = 0;
     for (const prev of previousEmbeddings) {
-      if (!Array.isArray(prev) || prev.length === 0) continue;
-      const sim = cosineSimilarity(vector, prev);
+      const prevF32 = toNormalizedFloat32Array(prev);
+      if (!prevF32) continue;
+      const sim = dotProductFloat32(vectorF32, prevF32);
       if (sim > highestSim) highestSim = sim;
     }
     if (highestSim >= maxSimilarity) {
       return {
         status: 'same_angle',
-        boundingBox: visibleBox,
-        isolatedByDetector: cropped.isolatedByDetector,
+        boundingBox: cropped.normalizedBox,
         focusMetrics,
-        vector,
+        vector: l2Normalize(vectorF32),
         sample: null,
         avgLuminance,
         isLowLight,
@@ -1729,10 +1246,9 @@ export async function evaluateCaptureCandidate(
 
   return {
     status: 'ready',
-    boundingBox: visibleBox,
-    isolatedByDetector: cropped.isolatedByDetector,
+    boundingBox: cropped.normalizedBox,
     focusMetrics,
-    vector,
+    vector: bundle?.embedding || l2Normalize(vectorF32),
     avgLuminance,
     isLowLight,
     sample:
@@ -1747,58 +1263,23 @@ export async function evaluateCaptureCandidate(
               ? { structural_vec: bundle.structural_vec }
               : {}),
             thumb: bundle.thumb,
-            isolated: cropped.isolatedByDetector,
-            segmented: cropped.segmented,
+            isolated: false,
+            segmented: false,
             created_at: new Date().toISOString(),
           },
   };
 }
 
 /**
- * Captura manual/automática de un lado en `Aprender`: aísla silueta + preprocesa luz
- * + extrae embedding normalizado y 2 variantes sintéticas de exposición (sombra y alta luz).
+ * Captura manual/automática de un lado en `Aprender` con auto-recorte inteligente por saliencia:
+ * extrae miniatura recortada + embedding normalizado + 2 variantes sintéticas de luz + descriptor 64D.
  */
 export async function captureManualReferenceShot(
   videoElement,
-  { angleLabel = 'Frontal (0°)' } = {}
+  { angleLabel = 'Frontal (0°)', cropMode = 'auto' } = {}
 ) {
-  const frame = drawSourceToFrameCanvas(videoElement);
-  if (!frame) return null;
-
-  const [detector, embedder, segmenter] = await Promise.all([
-    getObjectDetector(),
-    getImageEmbedder(),
-    getSegmenter(),
-  ]);
-
-  if (!embedder) return null;
-
-  const cropped = isolateProductCropFromFrame(detector, segmenter, frame, {
-    reuseMask: false,
-  });
-
-  let bundle = null;
-  try {
-    bundle = extractAugmentedReferenceBundle(
-      embedder,
-      cropped.cropCanvas,
-      cropped.cropCtx
-    );
-  } catch {
-    return null;
-  }
-
-  if (!bundle?.embedding) return null;
-
-  return {
-    id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+  return buildReferenceSampleFromSource(videoElement, {
     angle: angleLabel,
-    embedding: bundle.embedding,
-    light_embeddings: bundle.light_embeddings,
-    ...(bundle.structural_vec ? { structural_vec: bundle.structural_vec } : {}),
-    thumb: bundle.thumb,
-    isolated: cropped.isolatedByDetector,
-    segmented: cropped.segmented,
-    created_at: new Date().toISOString(),
-  };
+    cropMode,
+  });
 }

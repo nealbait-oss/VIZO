@@ -16,6 +16,8 @@ import {
   normalizeOcrTokens,
 } from '../lib/visionCache';
 
+export const MAX_SPACES_PER_USER = 3;
+
 export function generateClientUuid() {
   try {
     if (typeof globalThis !== 'undefined' && typeof globalThis.crypto?.randomUUID === 'function') {
@@ -280,6 +282,47 @@ async function executeProductWriteWithColumnFallback(execFn, baseRow) {
 /**
  * Helpers de caché offline (snapshots) para evitar pantalla en blanco sin red.
  */
+const SPACE_NOTIF_PREFS_PREFIX = 'vizo_space_notif_prefs_v1_';
+
+export function readCachedSpaceNotificationPrefs(userId) {
+  if (!userId) return {};
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = localStorage.getItem(`${SPACE_NOTIF_PREFS_PREFIX}${userId}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeCachedSpaceNotificationPrefs(userId, prefsMap = {}) {
+  if (!userId) return {};
+  const clean =
+    prefsMap && typeof prefsMap === 'object' && !Array.isArray(prefsMap)
+      ? prefsMap
+      : {};
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        `${SPACE_NOTIF_PREFS_PREFIX}${userId}`,
+        JSON.stringify(clean)
+      );
+    }
+  } catch {
+    // Ignorar error de cuota
+  }
+  return clean;
+}
+
+export function isSpaceNotificationEnabled(prefsMap, spaceId) {
+  if (!spaceId || !prefsMap || typeof prefsMap !== 'object') return true;
+  return prefsMap[spaceId] !== false;
+}
+
 export function readCachedUserSpaces(userId) {
   if (!userId) return [];
   try {
@@ -327,14 +370,22 @@ export function writeCachedSpaceData(spaceId, { products = [], orders = [] }) {
   if (!spaceId) return;
   try {
     if (typeof localStorage === 'undefined') return;
-    // Omitir embedding duplicado (ya reside en vizo_product_embeddings_cache_v1)
+    // Omitir embedding duplicado y variantes sintéticas/estructurales pesados
+    // (ya residen en vizo_product_embeddings_cache_v1 o en el servidor)
     const compactProducts = (Array.isArray(products) ? products : []).map((p) => {
       const { embedding: _rootEmb, ...restProduct } = p || {};
       return {
         ...restProduct,
         visual_samples: Array.isArray(p?.visual_samples)
           ? p.visual_samples.map(
-              ({ embedding: _e, vector: _v, image_data: _i, ...rest }) => rest
+              ({
+                embedding: _e,
+                vector: _v,
+                light_embeddings: _le,
+                structural_vec: _sv,
+                image_data: _i,
+                ...rest
+              }) => rest
             )
           : [],
       };
@@ -1293,8 +1344,56 @@ export async function deleteSpace(
   return { ok: true, id: spaceId, removedProductIds: productIds };
 }
 
+async function upsertTokenDirectSafe({
+  spaceId,
+  userId,
+  token,
+  platform = 'android',
+  deviceName = '',
+  notificationsEnabled = true,
+}) {
+  const rowWithPref = {
+    space_id: spaceId,
+    user_id: userId,
+    token,
+    platform,
+    device_name: deviceName,
+    notifications_enabled: Boolean(notificationsEnabled),
+    updated_at: new Date().toISOString(),
+  };
+
+  const first = await supabase
+    .from('vizo_device_tokens')
+    .upsert(rowWithPref, { onConflict: 'space_id,token' });
+
+  if (!first.error) {
+    return { ok: true };
+  }
+
+  if (isMissingColumnError(first.error, 'notifications_enabled')) {
+    if (!notificationsEnabled) {
+      await supabase
+        .from('vizo_device_tokens')
+        .delete()
+        .eq('space_id', spaceId)
+        .eq('token', token);
+      return { ok: true };
+    }
+    const { notifications_enabled: _omit, ...fallbackRow } = rowWithPref;
+    const second = await supabase
+      .from('vizo_device_tokens')
+      .upsert(fallbackRow, { onConflict: 'space_id,token' });
+    return second.error
+      ? { ok: false, error: second.error.message }
+      : { ok: true };
+  }
+
+  return { ok: false, error: first.error.message };
+}
+
 /**
  * 12. Registra o actualiza el token FCM del dispositivo en Supabase (`vizo_device_tokens`)
+ * respetando múltiples almacenes y la preferencia individual `notifications_enabled`.
  */
 export async function saveDevicePushToken({
   spaceId,
@@ -1302,53 +1401,209 @@ export async function saveDevicePushToken({
   token,
   platform = 'android',
   deviceName = '',
+  notificationsEnabled = null,
 }) {
   const cleanToken = typeof token === 'string' ? token.trim() : '';
-  if (!spaceId || !cleanToken) {
+  if (!spaceId || !cleanToken || !userId) {
     return { ok: false, skipped: true };
   }
 
+  const cachedPrefs = readCachedSpaceNotificationPrefs(userId);
+  const resolvedEnabled =
+    typeof notificationsEnabled === 'boolean'
+      ? notificationsEnabled
+      : isSpaceNotificationEnabled(cachedPrefs, spaceId);
+
   try {
-    const { data, error } = await supabase.rpc('upsert_vizo_device_token', {
-      p_space_id: spaceId,
-      p_token: cleanToken,
-      p_platform: platform,
-      p_device_name: deviceName,
+    if (!resolvedEnabled) {
+      return await upsertTokenDirectSafe({
+        spaceId,
+        userId,
+        token: cleanToken,
+        platform,
+        deviceName,
+        notificationsEnabled: false,
+      });
+    }
+
+    return await upsertTokenDirectSafe({
+      spaceId,
+      userId,
+      token: cleanToken,
+      platform,
+      deviceName,
+      notificationsEnabled: true,
     });
-
-    if (!error) {
-      return { ok: true, data };
-    }
-
-    // Fallback directo si la RPC aún no ha sido ejecutada en el proyecto Supabase
-    if (userId) {
-      const { error: upsertErr } = await supabase
-        .from('vizo_device_tokens')
-        .upsert(
-          {
-            space_id: spaceId,
-            user_id: userId,
-            token: cleanToken,
-            platform,
-            device_name: deviceName,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'space_id,token' }
-        );
-
-      if (!upsertErr) {
-        return { ok: true };
-      }
-      devWarn('[VIZO][Push] Fallback upsert_vizo_device_token falló:', upsertErr.message);
-      return { ok: false, error: upsertErr.message };
-    }
-
-    devWarn('[VIZO][Push] RPC upsert_vizo_device_token no disponible:', error.message);
-    return { ok: false, error: error.message };
   } catch (err) {
     devWarn('[VIZO][Push] Error guardando token FCM:', err?.message || err);
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+/**
+ * 12b. Sincroniza el token FCM actual para TODOS los almacenes vinculados del usuario.
+ */
+export async function syncSpacesPushTokens({
+  spaces = [],
+  prefsMap = {},
+  userId,
+  token,
+  platform = 'android',
+  deviceName = '',
+}) {
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+  if (!userId || !cleanToken || !Array.isArray(spaces) || spaces.length === 0) {
+    return { ok: false, skipped: true };
+  }
+
+  await Promise.allSettled(
+    spaces
+      .filter((s) => s?.id)
+      .map((s) =>
+        saveDevicePushToken({
+          spaceId: s.id,
+          userId,
+          token: cleanToken,
+          platform,
+          deviceName,
+          notificationsEnabled: isSpaceNotificationEnabled(prefsMap, s.id),
+        })
+      )
+  );
+  return { ok: true };
+}
+
+/**
+ * 12c. Obtiene preferencias por almacén (`notifications_enabled`) combinando caché local + Supabase.
+ */
+export async function fetchSpaceNotificationPrefs(userId, token = '') {
+  if (!userId) return {};
+  const merged = { ...readCachedSpaceNotificationPrefs(userId) };
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+
+  try {
+    const [{ data: memberRows }, { data: tokenRows }] = await Promise.all([
+      supabase
+        .from('vizo_space_members')
+        .select('*')
+        .eq('user_id', userId),
+      supabase
+        .from('vizo_device_tokens')
+        .select('*')
+        .eq('user_id', userId),
+    ]);
+
+    if (Array.isArray(memberRows)) {
+      for (const m of memberRows) {
+        if (m?.space_id && typeof m.notifications_enabled === 'boolean') {
+          merged[m.space_id] = m.notifications_enabled;
+        }
+      }
+    }
+
+    if (Array.isArray(tokenRows)) {
+      // Dar prioridad a la fila del dispositivo actual si existe
+      for (const t of tokenRows) {
+        if (
+          t?.space_id &&
+          typeof t.notifications_enabled === 'boolean' &&
+          (!cleanToken || t.token === cleanToken)
+        ) {
+          merged[t.space_id] = t.notifications_enabled;
+        }
+      }
+    }
+
+    writeCachedSpaceNotificationPrefs(userId, merged);
+  } catch {
+    // Conservar caché local sin romper si hay fallo de red
+  }
+
+  return merged;
+}
+
+/**
+ * 12d. Activa o desactiva notificaciones para un almacén específico (local + Supabase + FCM).
+ */
+export async function setSpaceNotificationPreference({
+  spaceId,
+  userId,
+  enabled,
+  token = '',
+  platform = 'android',
+  deviceName = '',
+}) {
+  if (!spaceId) return { ok: false, error: 'spaceId requerido' };
+  const cleanEnabled = Boolean(enabled);
+  const cleanToken = typeof token === 'string' ? token.trim() : '';
+
+  if (userId) {
+    const prev = readCachedSpaceNotificationPrefs(userId);
+    writeCachedSpaceNotificationPrefs(userId, {
+      ...prev,
+      [spaceId]: cleanEnabled,
+    });
+  }
+
+  try {
+    const { data, error } = await supabase.rpc(
+      'set_space_notification_preference',
+      {
+        p_space_id: spaceId,
+        p_enabled: cleanEnabled,
+        p_token: cleanToken,
+      }
+    );
+
+    if (!error) {
+      return { ok: true, enabled: cleanEnabled, data };
+    }
+  } catch {
+    // Usar fallback directo debajo
+  }
+
+  // Fallback seguro si la RPC no está desplegada aún
+  if (userId) {
+    await supabase
+      .from('vizo_space_members')
+      .update({ notifications_enabled: cleanEnabled })
+      .eq('space_id', spaceId)
+      .eq('user_id', userId)
+      .catch(() => {});
+
+    if (cleanToken) {
+      await upsertTokenDirectSafe({
+        spaceId,
+        userId,
+        token: cleanToken,
+        platform,
+        deviceName,
+        notificationsEnabled: cleanEnabled,
+      });
+    } else if (!cleanEnabled) {
+      const upd = await supabase
+        .from('vizo_device_tokens')
+        .update({
+          notifications_enabled: false,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('space_id', spaceId)
+        .eq('user_id', userId);
+
+      if (
+        upd?.error &&
+        isMissingColumnError(upd.error, 'notifications_enabled')
+      ) {
+        await supabase
+          .from('vizo_device_tokens')
+          .delete()
+          .eq('space_id', spaceId)
+          .eq('user_id', userId);
+      }
+    }
+  }
+
+  return { ok: true, enabled: cleanEnabled };
 }
 
 /**
