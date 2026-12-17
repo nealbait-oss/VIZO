@@ -21,6 +21,7 @@ import {
   collectEmbeddingsFromSamples,
   getProductReferenceEmbeddings,
   getProductStructuralVectors,
+  getProductOrbSignatures,
   partitionProductEmbeddings,
   reinforceProductFromScan,
   readEmbeddingsCacheMap,
@@ -36,12 +37,19 @@ import {
   VISION_INPUT_SIZE,
   LOW_LIGHT_LUMA_THRESHOLD,
   LOW_LIGHT_THRESHOLD_DELTA,
+  DEFAULT_MIN_SHARPNESS_SCORE,
   computeAverageLuminance,
+  computeRoiSharpnessMetrics,
+  hammingSimilarity128,
   preprocessFrameForVision,
   applySyntheticExposureVariant,
   autoCropFocusedObject,
   suppressResidualBackground,
 } from '../utils/visionPreprocess';
+import {
+  detectAndRectifyProductView,
+  inspectLiveGeometryPreview,
+} from '../utils/visionPerspective';
 
 export {
   MAX_REFERENCE_ANGLES,
@@ -64,6 +72,7 @@ export {
   collectEmbeddingsFromSamples,
   getProductReferenceEmbeddings,
   getProductStructuralVectors,
+  getProductOrbSignatures,
   partitionProductEmbeddings,
   reinforceProductFromScan,
   readEmbeddingsCacheMap,
@@ -73,20 +82,30 @@ export {
   removeCachedProductEmbeddings,
   pruneSpaceCachedProductEmbeddings,
   clearAllCachedProductEmbeddings,
+  inspectLiveGeometryPreview,
 };
 
 export const CROP_SIZE = VISION_INPUT_SIZE; // 224x224
 export const GUIDED_ROI_RATIO = 0.62;
+export const LEARN_CAPTURE_ROI_RATIO = 0.74;
 export const FALLBACK_ROI_RATIO = 0.68;
-export const THUMB_QUALITY = 0.72;
+export const THUMB_QUALITY = 0.74;
 
+export const FOCUS_ROI_SIZE = 96;
 export const SOBEL_ROI_SIZE = 64;
-export const MIN_SOBEL_EDGE_SCORE = 11.5;
+export const MIN_SOBEL_EDGE_SCORE = DEFAULT_MIN_SHARPNESS_SCORE;
 export const MAX_STABLE_MOTION_DIFF = 6.8;
 export const ABORT_COUNTDOWN_MOTION_DIFF = 10.5;
 
-const STRUCTURAL_BLEND_WEIGHT = 0.18;
-const VISUAL_BLEND_WEIGHT = 1 - STRUCTURAL_BLEND_WEIGHT; // 0.82
+const VISUAL_W_FULL = 0.78;
+const STRUCT_W_FULL = 0.14;
+const ORB_W_FULL = 0.08;
+const VISUAL_W_LEGACY = 0.84;
+const STRUCT_W_LEGACY = 0.16;
+const MULTI_VIEW_BONUS = 0.02;
+const MULTI_VIEW_SECOND_SIM_MIN = 0.67;
+const AMBIGUITY_MARGIN_MIN = 0.022;
+const AMBIGUITY_BYPASS_SCORE = 0.80;
 
 let visionPkgPromise = null;
 function loadVisionPkg() {
@@ -150,10 +169,9 @@ let focusCtx = null;
 let motionCanvas = null;
 let motionCtx = null;
 
-const SOBEL_PIXELS = SOBEL_ROI_SIZE * SOBEL_ROI_SIZE;
-const focusGrayBuf = new Uint8Array(SOBEL_PIXELS);
-const motionGrayBufA = new Uint8Array(SOBEL_PIXELS);
-const motionGrayBufB = new Uint8Array(SOBEL_PIXELS);
+const MOTION_PIXELS = SOBEL_ROI_SIZE * SOBEL_ROI_SIZE;
+const motionGrayBufA = new Uint8Array(MOTION_PIXELS);
+const motionGrayBufB = new Uint8Array(MOTION_PIXELS);
 let useMotionBufA = true;
 
 function getCropCanvasAndCtx() {
@@ -220,8 +238,8 @@ function getVariantCanvasAndCtx() {
 function getFocusCanvasAndCtx() {
   if (!focusCanvas) {
     focusCanvas = document.createElement('canvas');
-    focusCanvas.width = SOBEL_ROI_SIZE;
-    focusCanvas.height = SOBEL_ROI_SIZE;
+    focusCanvas.width = FOCUS_ROI_SIZE;
+    focusCanvas.height = FOCUS_ROI_SIZE;
     focusCtx = focusCanvas.getContext('2d', {
       willReadFrequently: true,
       alpha: false,
@@ -311,7 +329,6 @@ async function createTaskWithOfflineFallback(
 
 /**
  * Inicializa únicamente ImageEmbedder (`mobilenet_v3_small.tflite`, 4.12 MB) como singleton.
- * Eliminados efficientdet_lite0 y magic_touch del flujo para máxima fluidez y cero lag en Android.
  */
 export async function getImageEmbedder() {
   if (embedderInstance) return embedderInstance;
@@ -386,7 +403,6 @@ export function disposeProductVision() {
 /**
  * Extrae y dibuja el recorte cuadrado central guiado (`GUIDED_ROI_RATIO = 0.62` en video en vivo
  * o `0.88` en imágenes cargadas de galería) directamente hacia el canvas único 224x224.
- * Cero copias intermedias en memoria.
  */
 function cropGuidedRoiToCanvas(
   sourceEl,
@@ -434,16 +450,35 @@ function cropGuidedRoiToCanvas(
   };
 }
 
+function measureCanvasSharpness(canvasEl) {
+  const { ctx: fCtx } = getFocusCanvasAndCtx();
+  if (!fCtx || !canvasEl) {
+    return {
+      sharpnessScore: 0,
+      laplacianVar: 0,
+      tenengradScore: 0,
+      meanGray: 128,
+      isFocused: false,
+    };
+  }
+  fCtx.drawImage(canvasEl, 0, 0, FOCUS_ROI_SIZE, FOCUS_ROI_SIZE);
+  const imgData = fCtx.getImageData(0, 0, FOCUS_ROI_SIZE, FOCUS_ROI_SIZE);
+  return computeRoiSharpnessMetrics(imgData, {
+    centralRatio: 0.70,
+    minSharpness: DEFAULT_MIN_SHARPNESS_SCORE,
+  });
+}
+
 /**
- * Calcula nitidez mediante operador Sobel 3x3 y estabilidad temporal (Zero-GC ping-pong)
- * directamente sobre `cropCanvas` (224x224).
+ * Calcula estabilidad temporal (Zero-GC ping-pong 64x64) y nitidez real normalizada
+ * por exposición en el ROI central (Varianza del Laplaciano + Tenengrad sobre 96x96).
  */
 export function analyzeCropFocusAndStability(
   cropCanvasEl,
   prevGrayRef = null
 ) {
   if (!cropCanvasEl) return null;
-  const totalPixels = SOBEL_PIXELS;
+  const totalPixels = MOTION_PIXELS;
 
   // 1. Estabilidad temporal sobre el ROI central
   const { ctx: mCtx } = getMotionCanvasAndCtx();
@@ -462,7 +497,7 @@ export function analyzeCropFocusAndStability(
 
     let motionSum = 0;
     const prevGray = prevGrayRef?.current || null;
-    for (let i = 0; i < totalPixels; i++) {
+    for (let i = 0; i < totalPixels; i += 1) {
       const p = i * 4;
       const luma =
         (motionPixels[p] * 77 +
@@ -482,51 +517,17 @@ export function analyzeCropFocusAndStability(
     }
   }
 
-  // 2. Nitidez Sobel 3x3 sobre la misma vista 64x64
-  const { ctx: fCtx } = getFocusCanvasAndCtx();
-  let edgeScore = 0;
-  if (fCtx) {
-    fCtx.drawImage(cropCanvasEl, 0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
-    const { data } = fCtx.getImageData(0, 0, SOBEL_ROI_SIZE, SOBEL_ROI_SIZE);
-    for (let i = 0; i < totalPixels; i++) {
-      const p = i * 4;
-      focusGrayBuf[i] =
-        (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
-    }
-
-    let edgeSum = 0;
-    let edgeCount = 0;
-    for (let y = 1; y < SOBEL_ROI_SIZE - 1; y++) {
-      const rowOffset = y * SOBEL_ROI_SIZE;
-      for (let x = 1; x < SOBEL_ROI_SIZE - 1; x++) {
-        const idx = rowOffset + x;
-        const gx =
-          -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] +
-          focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] -
-          2 * focusGrayBuf[idx - 1] +
-          2 * focusGrayBuf[idx + 1] -
-          focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
-          focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
-
-        const gy =
-          -focusGrayBuf[idx - SOBEL_ROI_SIZE - 1] -
-          2 * focusGrayBuf[idx - SOBEL_ROI_SIZE] -
-          focusGrayBuf[idx - SOBEL_ROI_SIZE + 1] +
-          focusGrayBuf[idx + SOBEL_ROI_SIZE - 1] +
-          2 * focusGrayBuf[idx + SOBEL_ROI_SIZE] +
-          focusGrayBuf[idx + SOBEL_ROI_SIZE + 1];
-
-        edgeSum += (Math.abs(gx) + Math.abs(gy)) * 0.125;
-        edgeCount++;
-      }
-    }
-    edgeScore = edgeCount > 0 ? edgeSum / edgeCount : 0;
-  }
+  // 2. Nitidez real en ROI central (Laplaciano + Tenengrad normalizados por luminancia)
+  const sharp = measureCanvasSharpness(cropCanvasEl);
 
   return {
-    edgeScore,
+    edgeScore: sharp.sharpnessScore,
+    sharpnessScore: sharp.sharpnessScore,
+    laplacianVar: sharp.laplacianVar,
+    tenengradScore: sharp.tenengradScore,
+    meanGray: sharp.meanGray,
     motionDiff,
-    isFocused: edgeScore >= MIN_SOBEL_EDGE_SCORE,
+    isFocused: sharp.isFocused,
     isSteady: motionDiff <= MAX_STABLE_MOTION_DIFF,
     isBrusqueMotion: motionDiff > ABORT_COUNTDOWN_MOTION_DIFF,
   };
@@ -547,41 +548,11 @@ function extractEmbeddingFloat32(embedder, canvasEl) {
   }
 }
 
-/**
- * Un único `getImageData` sobre `cropCanvas` (224x224) + supresión suave de esquinas si hay máscara
- * + normalización proporcional RGB + vector MobileNetV3 Float32Array + descriptor 64D.
- */
-function preprocessAndExtractLiveFeatures(
-  embedder,
-  cropCanvasEl,
-  cropCtxEl,
-  { saliencyInfo = null } = {}
-) {
-  const imgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
-  if (saliencyInfo && !saliencyInfo.isLowSaliency) {
-    suppressResidualBackground(imgData, saliencyInfo);
-  }
-  const prep = preprocessFrameForVision(imgData, {
-    ignoreNeutralBg: false,
-    computeStructural: true,
-  });
-  cropCtxEl.putImageData(prep.imageData, 0, 0);
-  const vectorF32 = extractEmbeddingFloat32(embedder, cropCanvasEl);
-  return {
-    vectorF32,
-    structuralVector: prep.structuralVector,
-    avgLuminance: prep.avgLuminance,
-    isLowLight: prep.isLowLight,
-    thresholdDelta: prep.thresholdDelta,
-    edgeEnergy: prep.edgeEnergy,
-  };
-}
-
-function encodeThumbFromCanvas(canvasEl) {
+function encodeThumbFromCanvas(canvasEl, quality = THUMB_QUALITY) {
   try {
-    let thumb = canvasEl.toDataURL('image/webp', THUMB_QUALITY);
+    let thumb = canvasEl.toDataURL('image/webp', quality);
     if (!thumb.startsWith('data:image/webp')) {
-      thumb = canvasEl.toDataURL('image/jpeg', THUMB_QUALITY);
+      thumb = canvasEl.toDataURL('image/jpeg', quality);
     }
     return thumb;
   } catch {
@@ -590,20 +561,60 @@ function encodeThumbFromCanvas(canvasEl) {
 }
 
 /**
+ * Un único `getImageData` sobre `cropCanvas` (224x224) + supresión suave de esquinas si aplica
+ * + CLAHE en CIELAB + vector MobileNetV3 Float32Array + descriptor 64D + firma ORB-128.
+ */
+function preprocessAndExtractLiveFeatures(
+  embedder,
+  cropCanvasEl,
+  cropCtxEl,
+  { saliencyInfo = null, wasWarped = false, capturePreview = false } = {}
+) {
+  const imgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  if (saliencyInfo && !saliencyInfo.isLowSaliency && !wasWarped) {
+    suppressResidualBackground(imgData, saliencyInfo);
+  }
+  const prep = preprocessFrameForVision(imgData, {
+    ignoreNeutralBg: wasWarped,
+    computeStructural: true,
+    computeOrb: true,
+  });
+  cropCtxEl.putImageData(prep.imageData, 0, 0);
+
+  const normalizedPreviewUrl = capturePreview
+    ? encodeThumbFromCanvas(cropCanvasEl, 0.55)
+    : null;
+
+  const vectorF32 = extractEmbeddingFloat32(embedder, cropCanvasEl);
+  return {
+    vectorF32,
+    structuralVector: prep.structuralVector,
+    orbSignature: prep.orbSignature,
+    avgLuminance: prep.avgLuminance,
+    isLowLight: prep.isLowLight,
+    thresholdDelta: prep.thresholdDelta,
+    edgeEnergy: prep.edgeEnergy,
+    normalizedPreviewUrl,
+  };
+}
+
+/**
  * Extrae para un lado capturado en `Aprender` / `Almacén`:
- * - Miniatura WebP natural (recortada pero sin atenuar esquinas ni normalizar brillo)
- * - Supresión suave de esquinas de fondo + embedding principal normalizado + `structural_vec` 64D
- * - 2 variantes sintéticas de exposición ('dark' sombra y 'bright' alta luz) sobre el mismo recorte
+ * - Miniatura WebP limpia (ya rectificada en perspectiva y recortada, con color natural)
+ * - Supresión suave de esquinas de fondo + CLAHE CIELAB + embedding principal MobileNetV3
+ * - Descriptor cromático/estructural 64D + firma binaria ORB-128
+ * - 2 variantes sintéticas realistas ('dark' sombra diagonal y 'bright' contraluz suave)
  */
 function extractAugmentedReferenceBundle(
   embedder,
   cropCanvasEl,
   cropCtxEl,
-  { saliencyInfo = null } = {}
+  { saliencyInfo = null, wasWarped = false, captureDebugPreview = false } = {}
 ) {
+  const sharp = measureCanvasSharpness(cropCanvasEl);
   const thumb = encodeThumbFromCanvas(cropCanvasEl);
   const rawCropImgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
-  if (saliencyInfo && !saliencyInfo.isLowSaliency) {
+  if (saliencyInfo && !saliencyInfo.isLowSaliency && !wasWarped) {
     suppressResidualBackground(rawCropImgData, saliencyInfo);
   }
 
@@ -619,10 +630,15 @@ function extractAugmentedReferenceBundle(
   }
 
   const mainPrep = preprocessFrameForVision(rawCropImgData, {
-    ignoreNeutralBg: false,
+    ignoreNeutralBg: wasWarped,
     computeStructural: true,
+    computeOrb: true,
   });
   cropCtxEl.putImageData(mainPrep.imageData, 0, 0);
+
+  const debugNormalizedThumb = captureDebugPreview
+    ? encodeThumbFromCanvas(cropCanvasEl, 0.55)
+    : '';
 
   const primaryF32 = extractEmbeddingFloat32(embedder, cropCanvasEl);
   if (!primaryF32) return null;
@@ -636,11 +652,12 @@ function extractAugmentedReferenceBundle(
           rawSnapshotImgData,
           variantImgData,
           variant,
-          { ignoreNeutralBg: false }
+          { ignoreNeutralBg: wasWarped }
         );
         preprocessFrameForVision(variantImgData, {
-          ignoreNeutralBg: false,
+          ignoreNeutralBg: wasWarped,
           computeStructural: false,
+          computeOrb: false,
         });
         varCtx.putImageData(variantImgData, 0, 0);
         const variantF32 = extractEmbeddingFloat32(embedder, varCanvas);
@@ -659,14 +676,21 @@ function extractAugmentedReferenceBundle(
     structural_vec: mainPrep.structuralVector
       ? Array.from(mainPrep.structuralVector, (v) => Math.round(v * 1e4) / 1e4)
       : null,
+    orb_sig: mainPrep.orbSignature
+      ? Array.from(mainPrep.orbSignature, (u) => u >>> 0)
+      : null,
     thumb,
     avgLuminance: mainPrep.avgLuminance,
     isLowLight: mainPrep.isLowLight,
+    sharpnessScore: sharp.sharpnessScore,
+    laplacianVar: sharp.laplacianVar,
+    tenengradScore: sharp.tenengradScore,
+    debugNormalizedThumb,
   };
 }
 
 /**
- * Construye una muestra visual (auto-recorte por saliencia o encuadre completo)
+ * Construye una muestra visual rectificada en perspectiva (o encuadre completo)
  * conservando `_fullFrameThumb` en RAM para permitir alternar recorte/completo sin recapturar.
  */
 async function buildReferenceSampleFromSource(
@@ -688,26 +712,33 @@ async function buildReferenceSampleFromSource(
   const { canvas: cCanvas, ctx: cCtx } = getCropCanvasAndCtx();
   if (!cCtx) return null;
 
+  const isVideo = Boolean(sourceEl?.videoWidth);
+  let rectRes = null;
   let saliencyInfo = null;
   let autoCroppedFlag = false;
 
   if (cropMode === 'full') {
     cCtx.drawImage(fullSnap.cropCanvas, 0, 0, CROP_SIZE, CROP_SIZE);
   } else {
-    const autoRes = autoCropFocusedObject(sourceEl, {
+    rectRes = detectAndRectifyProductView(sourceEl, {
       outCanvas: cCanvas,
       outCtx: cCtx,
-      applyNeutralSuppression: false,
+      roiRatio: isVideo ? LEARN_CAPTURE_ROI_RATIO : 0.94,
+      fastLiveMode: false,
     });
-    if (!autoRes) return null;
-    saliencyInfo = autoRes.saliencyInfo;
-    autoCroppedFlag = !autoRes.isLowSaliency;
+    if (!rectRes) return null;
+    saliencyInfo = rectRes.saliencyInfo;
+    autoCroppedFlag = rectRes.method !== 'guided_center';
   }
+
+  const captureDebugPreview = Boolean(import.meta.env?.DEV);
 
   let bundle = null;
   try {
     bundle = extractAugmentedReferenceBundle(embedder, cCanvas, cCtx, {
       saliencyInfo,
+      wasWarped: Boolean(rectRes?.wasWarped),
+      captureDebugPreview,
     });
   } catch (err) {
     if (import.meta.env.DEV) {
@@ -718,23 +749,61 @@ async function buildReferenceSampleFromSource(
 
   if (!bundle?.embedding) return null;
 
+  const perspectiveMeta =
+    cropMode === 'full'
+      ? {
+          method: 'full_frame',
+          skew_deg: 0,
+          sharpness: Math.round((bundle.sharpnessScore || 0) * 10) / 10,
+          avg_luma: Math.round(bundle.avgLuminance || 128),
+          clahe_applied: true,
+          quad: null,
+          box: { x: 0, y: 0, width: 1, height: 1 },
+        }
+      : {
+          method: rectRes?.method || 'contour_bbox',
+          skew_deg: Math.round((rectRes?.skewDeg || 0) * 10) / 10,
+          sharpness: Math.round((bundle.sharpnessScore || 0) * 10) / 10,
+          avg_luma: Math.round(bundle.avgLuminance || 128),
+          clahe_applied: true,
+          quad: Array.isArray(rectRes?.quadNormalized)
+            ? rectRes.quadNormalized.map((p) => ({
+                x: Math.round(p.x * 1000) / 1000,
+                y: Math.round(p.y * 1000) / 1000,
+              }))
+            : null,
+          box: rectRes?.cropBox
+            ? {
+                x: Math.round(rectRes.cropBox.x * 1000) / 1000,
+                y: Math.round(rectRes.cropBox.y * 1000) / 1000,
+                width: Math.round(rectRes.cropBox.width * 1000) / 1000,
+                height: Math.round(rectRes.cropBox.height * 1000) / 1000,
+              }
+            : null,
+        };
+
   return {
     id: `ref_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     angle,
     embedding: bundle.embedding,
     light_embeddings: bundle.light_embeddings,
     ...(bundle.structural_vec ? { structural_vec: bundle.structural_vec } : {}),
+    ...(bundle.orb_sig ? { orb_sig: bundle.orb_sig } : {}),
+    perspective_meta: perspectiveMeta,
     thumb: bundle.thumb,
     isolated: autoCroppedFlag,
-    segmented: false,
+    segmented: Boolean(rectRes?.wasWarped),
     _cropMode: cropMode === 'full' ? 'full' : 'auto',
     _fullFrameThumb: fullFrameThumb,
+    ...(bundle.debugNormalizedThumb
+      ? { _debugNormalizedThumb: bundle.debugNormalizedThumb }
+      : {}),
     created_at: new Date().toISOString(),
   };
 }
 
 /**
- * Extrae una muestra visual completa desde una imagen subida o video (auto-recorte activado).
+ * Extrae una muestra visual completa desde una imagen subida o video (auto-recorte + perspectiva).
  */
 export async function extractProductReferenceFromSource(
   sourceEl,
@@ -745,7 +814,7 @@ export async function extractProductReferenceFromSource(
 
 /**
  * Recalcula embeddings, variantes sintéticas de luz y miniatura al alternar
- * entre 'auto' (saliencia) y 'full' (encuadre completo) sin volver a tomar la foto.
+ * entre 'auto' (perspectiva/contorno) y 'full' (encuadre completo) sin volver a tomar la foto.
  */
 export async function rebuildReferenceSampleFromSnapshot(
   fullFrameDataUrl,
@@ -768,18 +837,17 @@ export async function rebuildReferenceSampleFromSnapshot(
 }
 
 /**
- * Pipeline híbrido en vivo (<40 ms):
- * - Nivel 1 determinista: `BarcodeDetector` nativo con búsqueda O(1) en `barcodeMap` del catálogo.
- *   Si encuentra un SKU registrado, retorna de inmediato con confianza 0.99 sin invocar TFLite.
- *   Si decodifica un código no registrado en el catálogo, lo reporta en `unregisteredBarcode`.
- * - Nivel 2 visual: MobileNetV3-Small sobre ROI cuadrado calibrado (`GUIDED_ROI_RATIO = 0.62`),
- *   LUT proporcional preservadora de matiz RGB, `dotProductFloat32` Zero-GC (`0.82 * visual +
- *   0.18 * structural`), bono OCR en banda intermedia y ajuste `-0.03` si `Y_avg < 75`.
+ * Comparador multi-señal Few-Shot contra índice compilado:
+ * - Similitud semántica MobileNetV3 (0.78) + LAB Chroma/HOG 64D (0.14) + ORB-128 Hamming (0.08)
+ * - Bono por consenso multi-ángulo (`>= 4` vectores del mismo producto por encima de `0.67`)
+ * - Bono OCR en banda intermedia (`OCR_INTERMEDIATE_MIN..OCR_INTERMEDIATE_MAX`)
+ * - Guardia de margen respecto al 2.º mejor producto (`AMBIGUITY_MARGIN_MIN`)
  */
 function scoreCompiledCatalog(
   compiledIndex,
   liveVectorF32,
   liveStructuralF32,
+  liveOrbSig,
   ocrTokens,
   effectiveThreshold
 ) {
@@ -787,30 +855,56 @@ function scoreCompiledCatalog(
   let bestProduct = null;
   let bestScore = 0;
   let bestRawScore = 0;
+  let bestVisualSim = 0;
+  let bestStructSim = 0;
+  let bestOrbSim = 0;
   let bestOcrBoosted = false;
+
+  let secondBestProduct = null;
+  let secondBestScore = 0;
 
   for (let eIdx = 0; eIdx < compiledIndex.entries.length; eIdx += 1) {
     const entry = compiledIndex.entries[eIdx];
     const refVectors = entry.refVectors;
     let maxVisualSim = 0;
+    let consensusHits = 0;
 
     for (let i = 0; i < refVectors.length; i += 1) {
       const sim = dotProductFloat32(liveVectorF32, refVectors[i]);
       if (sim > maxVisualSim) maxVisualSim = sim;
+      if (sim >= MULTI_VIEW_SECOND_SIM_MIN) consensusHits += 1;
     }
 
-    let combinedVisual = maxVisualSim;
+    let maxStructSim = 0;
     if (liveStructuralF32 && entry.structVectors.length > 0) {
-      let maxStructSim = 0;
       for (let i = 0; i < entry.structVectors.length; i += 1) {
         const sSim = dotProductFloat32(liveStructuralF32, entry.structVectors[i]);
         if (sSim > maxStructSim) maxStructSim = sSim;
       }
-      if (maxStructSim > 0) {
-        combinedVisual =
-          VISUAL_BLEND_WEIGHT * maxVisualSim +
-          STRUCTURAL_BLEND_WEIGHT * maxStructSim;
+    }
+
+    let maxOrbSim = 0;
+    if (liveOrbSig && entry.orbVectors && entry.orbVectors.length > 0) {
+      for (let i = 0; i < entry.orbVectors.length; i += 1) {
+        const oSim = hammingSimilarity128(liveOrbSig, entry.orbVectors[i]);
+        if (oSim > maxOrbSim) maxOrbSim = oSim;
       }
+    }
+
+    let combinedVisual = maxVisualSim;
+    if (maxStructSim > 0 && maxOrbSim > 0) {
+      combinedVisual =
+        VISUAL_W_FULL * maxVisualSim +
+        STRUCT_W_FULL * maxStructSim +
+        ORB_W_FULL * maxOrbSim;
+    } else if (maxStructSim > 0) {
+      combinedVisual =
+        VISUAL_W_LEGACY * maxVisualSim + STRUCT_W_LEGACY * maxStructSim;
+    }
+
+    // Consenso multi-vista (> 3 vectores equivalen a >= 2 lados reales coincidiendo)
+    if (consensusHits >= 4) {
+      combinedVisual = Math.min(0.985, combinedVisual + MULTI_VIEW_BONUS);
     }
 
     let finalScore = combinedVisual;
@@ -840,36 +934,62 @@ function scoreCompiledCatalog(
     }
 
     if (finalScore > bestScore) {
+      secondBestScore = bestScore;
+      secondBestProduct = bestProduct;
+
       bestScore = finalScore;
       bestRawScore = combinedVisual;
+      bestVisualSim = maxVisualSim;
+      bestStructSim = maxStructSim;
+      bestOrbSim = maxOrbSim;
       bestProduct = entry.product;
       bestOcrBoosted = ocrBoosted;
+    } else if (finalScore > secondBestScore) {
+      secondBestScore = finalScore;
+      secondBestProduct = entry.product;
     }
   }
 
+  const margin = compiledIndex.entries.length >= 2 ? bestScore - secondBestScore : 1;
+  const ambiguousMargin =
+    compiledIndex.entries.length >= 2 &&
+    bestScore >= effectiveThreshold &&
+    bestScore < AMBIGUITY_BYPASS_SCORE &&
+    !bestOcrBoosted &&
+    margin < AMBIGUITY_MARGIN_MIN;
+
   const matchedProduct =
-    bestProduct && bestScore >= effectiveThreshold ? bestProduct : null;
+    bestProduct && bestScore >= effectiveThreshold && !ambiguousMargin
+      ? bestProduct
+      : null;
 
   return {
     matchedProduct,
+    bestProduct,
     bestScore,
     bestRawScore,
+    bestVisualSim,
+    bestStructSim,
+    bestOrbSim,
+    secondBestProduct,
+    secondBestScore,
+    margin,
+    ambiguousMargin,
     bestOcrBoosted,
   };
 }
 
 /**
- * Pipeline híbrido simétrico en vivo:
- * - Nivel 1 determinista: `BarcodeDetector` nativo con búsqueda O(1) en `barcodeMap`.
- * - Nivel 2 Pasada 1: Auto-Recorte Inteligente por Saliencia (`autoCropFocusedObject`)
- *   + supresión suave de esquinas + LUT proporcional + MobileNetV3 (`0.82 * visual + 0.18 * structural`).
- * - Nivel 2 Pasada 2 (fallback rápido): Si la saliencia es baja o no hubo match y el auto-recorte
- *   fue estrecho (<80%), evalúa el recorte central fijo (`FALLBACK_ROI_RATIO = 0.68`) y conserva la mejor similitud.
+ * Pipeline híbrido simétrico en vivo (< 45 ms):
+ * - Nivel 1 determinista: `BarcodeDetector` nativo O(1) contra SKU.
+ * - Nivel 2 Pasada 1: Contorno + rectificación de perspectiva (`detectAndRectifyProductView`)
+ *   + CLAHE CIELAB + MobileNetV3 + 64D LAB/HOG + ORB-128.
+ * - Nivel 2 Pasada 2: Fallback central (`FALLBACK_ROI_RATIO = 0.68`) cuando baja saliencia o sin match.
  */
 export async function analyzeFrameForProduct(
   videoElement,
   catalogProducts = [],
-  { ocrTokens = [] } = {}
+  { ocrTokens = [], debug = false } = {}
 ) {
   if (!videoElement) {
     return {
@@ -885,9 +1005,12 @@ export async function analyzeFrameForProduct(
       avgLuminance: 128,
       isLowLight: false,
       effectiveThreshold: IDENTIFY_THRESHOLD,
+      debugInfo: null,
     };
   }
 
+  const t0 =
+    typeof performance !== 'undefined' ? performance.now() : Date.now();
   const compiledIndex = buildCatalogVisionIndex(catalogProducts);
 
   // 1) Nivel 1: Lectura nativa ultrarrápida de código de barras / QR
@@ -915,19 +1038,41 @@ export async function analyzeFrameForProduct(
         avgLuminance: 128,
         isLowLight: false,
         effectiveThreshold: IDENTIFY_THRESHOLD,
+        debugInfo: debug
+          ? {
+              latencyMs: Math.round(
+                (typeof performance !== 'undefined'
+                  ? performance.now()
+                  : Date.now()) - t0
+              ),
+              method: 'barcode',
+              quadInSource: null,
+              boundingBox: box,
+              sharpnessScore: 100,
+              avgLuminance: 128,
+              semanticSim: 0.99,
+              structuralSim: 0,
+              orbSim: 0,
+              secondBestName: null,
+              margin: 1,
+              ambiguousMargin: false,
+              normalizedPreviewUrl: null,
+            }
+          : null,
       };
     }
   }
 
-  // 2) Nivel 2 Pasada 1: Auto-recorte por saliencia en canvas preasignado 224x224
+  // 2) Nivel 2 Pasada 1: Detección geométrica / rectificación + CLAHE CIELAB
   const { canvas: cCanvas, ctx: cCtx } = getCropCanvasAndCtx();
-  const autoRes = autoCropFocusedObject(videoElement, {
+  const rectRes = detectAndRectifyProductView(videoElement, {
     outCanvas: cCanvas,
     outCtx: cCtx,
-    applyNeutralSuppression: false,
+    roiRatio: LEARN_CAPTURE_ROI_RATIO,
+    fastLiveMode: true,
   });
 
-  if (!autoRes) {
+  if (!rectRes) {
     return {
       matchedProduct: null,
       confidence: 0,
@@ -941,18 +1086,24 @@ export async function analyzeFrameForProduct(
       avgLuminance: 128,
       isLowLight: false,
       effectiveThreshold: IDENTIFY_THRESHOLD,
+      debugInfo: null,
     };
   }
+
+  const sharpInfo = debug ? measureCanvasSharpness(cCanvas) : null;
 
   const embedder = await getImageEmbedder();
   if (!embedder || compiledIndex.entries.length === 0) {
     const quickImg = cCtx.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
-    const avgLuma = computeAverageLuminance(quickImg, { stride: 8 });
+    const avgLuma = computeAverageLuminance(quickImg, {
+      stride: 8,
+      ignoreNeutralBg: rectRes.wasWarped,
+    });
     return {
       matchedProduct: null,
       confidence: 0,
-      boundingBox: autoRes.normalizedSourceBox,
-      isAutoCropped: !autoRes.isLowSaliency,
+      boundingBox: rectRes.normalizedSourceBox,
+      isAutoCropped: rectRes.method !== 'guided_center',
       matchSource: null,
       detectedBarcode: null,
       unregisteredBarcode: barcodeHit || null,
@@ -963,20 +1114,43 @@ export async function analyzeFrameForProduct(
       effectiveThreshold:
         IDENTIFY_THRESHOLD +
         (avgLuma < LOW_LIGHT_LUMA_THRESHOLD ? -LOW_LIGHT_THRESHOLD_DELTA : 0),
+      debugInfo: debug
+        ? {
+            latencyMs: Math.round(
+              (typeof performance !== 'undefined'
+                ? performance.now()
+                : Date.now()) - t0
+            ),
+            method: rectRes.method,
+            quadInSource: rectRes.quadInSource,
+            boundingBox: rectRes.normalizedSourceBox,
+            sharpnessScore: sharpInfo?.sharpnessScore ?? 0,
+            avgLuminance: avgLuma,
+            semanticSim: 0,
+            structuralSim: 0,
+            orbSim: 0,
+            secondBestName: null,
+            margin: 0,
+            ambiguousMargin: false,
+            normalizedPreviewUrl: null,
+          }
+        : null,
     };
   }
 
   let pass1Features = null;
   try {
     pass1Features = preprocessAndExtractLiveFeatures(embedder, cCanvas, cCtx, {
-      saliencyInfo: autoRes.saliencyInfo,
+      saliencyInfo: rectRes.saliencyInfo,
+      wasWarped: rectRes.wasWarped,
+      capturePreview: debug,
     });
   } catch {
     return {
       matchedProduct: null,
       confidence: 0,
-      boundingBox: autoRes.normalizedSourceBox,
-      isAutoCropped: !autoRes.isLowSaliency,
+      boundingBox: rectRes.normalizedSourceBox,
+      isAutoCropped: rectRes.method !== 'guided_center',
       matchSource: null,
       detectedBarcode: null,
       unregisteredBarcode: barcodeHit || null,
@@ -985,6 +1159,7 @@ export async function analyzeFrameForProduct(
       avgLuminance: 128,
       isLowLight: false,
       effectiveThreshold: IDENTIFY_THRESHOLD,
+      debugInfo: null,
     };
   }
 
@@ -992,8 +1167,8 @@ export async function analyzeFrameForProduct(
     return {
       matchedProduct: null,
       confidence: 0,
-      boundingBox: autoRes.normalizedSourceBox,
-      isAutoCropped: !autoRes.isLowSaliency,
+      boundingBox: rectRes.normalizedSourceBox,
+      isAutoCropped: rectRes.method !== 'guided_center',
       matchSource: null,
       detectedBarcode: null,
       unregisteredBarcode: barcodeHit || null,
@@ -1003,6 +1178,7 @@ export async function analyzeFrameForProduct(
       isLowLight: Boolean(pass1Features?.isLowLight),
       effectiveThreshold:
         IDENTIFY_THRESHOLD + (pass1Features?.thresholdDelta || 0),
+      debugInfo: null,
     };
   }
 
@@ -1011,19 +1187,26 @@ export async function analyzeFrameForProduct(
     compiledIndex,
     pass1Features.vectorF32,
     pass1Features.structuralVector,
+    pass1Features.orbSignature,
     ocrTokens,
     effectiveThreshold
   );
   let winningVectorF32 = pass1Features.vectorF32;
   let avgLuminance = pass1Features.avgLuminance;
   let isLowLight = pass1Features.isLowLight;
-  let winningBox = autoRes.normalizedSourceBox;
-  let usedAutoCrop = !autoRes.isLowSaliency;
+  let winningBox = rectRes.normalizedSourceBox;
+  let winningQuad = rectRes.quadInSource;
+  let winningQuadInRoi = rectRes.quadNormalized;
+  let winningCropBoxInRoi = rectRes.cropBox;
+  let winningMethod = rectRes.method;
+  let winningPreviewUrl = pass1Features.normalizedPreviewUrl;
+  let usedAutoCrop = rectRes.method !== 'guided_center';
 
-  // Pasada 2 rápida (marco central fijo 0.68) si baja saliencia o auto-recorte muy cerrado sin match
+  // Pasada 2 rápida (marco central fijo 0.68) si baja saliencia o sin coincidencia
   const shouldRunCentralFallback =
-    autoRes.isLowSaliency ||
-    (!winner.matchedProduct && autoRes.cropBox.width < 0.8);
+    rectRes.isLowSaliency ||
+    (!winner.matchedProduct &&
+      (rectRes.wasWarped || rectRes.cropBox.width < 0.8));
 
   if (shouldRunCentralFallback) {
     const centralCrop = cropGuidedRoiToCanvas(videoElement, {
@@ -1035,7 +1218,8 @@ export async function analyzeFrameForProduct(
         const pass2Features = preprocessAndExtractLiveFeatures(
           embedder,
           centralCrop.cropCanvas,
-          centralCrop.cropCtx
+          centralCrop.cropCtx,
+          { capturePreview: debug }
         );
         if (pass2Features?.vectorF32) {
           const thr2 = IDENTIFY_THRESHOLD + pass2Features.thresholdDelta;
@@ -1043,6 +1227,7 @@ export async function analyzeFrameForProduct(
             compiledIndex,
             pass2Features.vectorF32,
             pass2Features.structuralVector,
+            pass2Features.orbSignature,
             ocrTokens,
             thr2
           );
@@ -1053,6 +1238,12 @@ export async function analyzeFrameForProduct(
             avgLuminance = pass2Features.avgLuminance;
             isLowLight = pass2Features.isLowLight;
             winningBox = centralCrop.normalizedBox;
+            winningQuad = null;
+            winningQuadInRoi = null;
+            winningCropBoxInRoi = null;
+            winningMethod = 'central_fallback';
+            winningPreviewUrl =
+              pass2Features.normalizedPreviewUrl || winningPreviewUrl;
             usedAutoCrop = false;
           }
         }
@@ -1074,6 +1265,7 @@ export async function analyzeFrameForProduct(
     rawVisualScore: winner.bestRawScore,
     boundingBox: winningBox,
     isAutoCropped: usedAutoCrop,
+    rectificationMethod: winningMethod,
     matchSource: matched ? 'vision' : null,
     detectedBarcode: null,
     unregisteredBarcode: matched ? null : barcodeHit || null,
@@ -1084,6 +1276,31 @@ export async function analyzeFrameForProduct(
     avgLuminance,
     isLowLight,
     effectiveThreshold,
+    debugInfo: debug
+      ? {
+          latencyMs: Math.round(
+            (typeof performance !== 'undefined'
+              ? performance.now()
+              : Date.now()) - t0
+          ),
+          method: winningMethod,
+          quadInSource: winningQuad,
+          quadInRoi: winningQuadInRoi,
+          cropBoxInRoi: winningCropBoxInRoi,
+          boundingBox: winningBox,
+          sharpnessScore: sharpInfo?.sharpnessScore ?? 0,
+          avgLuminance,
+          semanticSim: winner.bestVisualSim,
+          structuralSim: winner.bestStructSim,
+          orbSim: winner.bestOrbSim,
+          candidateName: winner.bestProduct?.name || null,
+          secondBestName: winner.secondBestProduct?.name || null,
+          secondBestScore: winner.secondBestScore,
+          margin: winner.margin,
+          ambiguousMargin: winner.ambiguousMargin,
+          normalizedPreviewUrl: winningPreviewUrl,
+        }
+      : null,
   };
 }
 
@@ -1095,8 +1312,8 @@ export async function identifyProduct(sourceElement, catalogProducts = []) {
 }
 
 /**
- * Evalúa si un frame en vivo dentro del ROI 0.62 cumple Sobel 3x3, estabilidad temporal
- * y novedad angular respecto a capturas anteriores (sin ObjectDetector ni Segmenter).
+ * Evalúa si un frame en vivo dentro del ROI cumple nitidez normalizada (Laplaciano + Tenengrad),
+ * estabilidad temporal (Zero-GC ping-pong) y novedad angular respecto a capturas anteriores.
  */
 export async function evaluateCaptureCandidate(
   videoElement,
@@ -1108,6 +1325,7 @@ export async function evaluateCaptureCandidate(
     skipSimilarityCheck = false,
     skipEmbedding = false,
     skipThumb = false,
+    inspectGeometry = false,
   } = {}
 ) {
   const cropped = cropGuidedRoiToCanvas(videoElement, {
@@ -1118,6 +1336,7 @@ export async function evaluateCaptureCandidate(
       status: 'no_frame',
       boundingBox: null,
       focusMetrics: null,
+      geometryPreview: null,
       sample: null,
       avgLuminance: 128,
       isLowLight: false,
@@ -1133,12 +1352,17 @@ export async function evaluateCaptureCandidate(
     prevGrayRef
   );
 
+  const geometryPreview = inspectGeometry
+    ? inspectLiveGeometryPreview(videoElement, { roiRatio: LEARN_CAPTURE_ROI_RATIO })
+    : null;
+
   const embedder = await getImageEmbedder();
   if (!embedder) {
     return {
       status: 'loading',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1150,6 +1374,7 @@ export async function evaluateCaptureCandidate(
       status: 'unfocused',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1161,6 +1386,7 @@ export async function evaluateCaptureCandidate(
       status: 'unstable',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1172,6 +1398,7 @@ export async function evaluateCaptureCandidate(
       status: 'ready',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       vector: null,
       sample: null,
       avgLuminance,
@@ -1195,13 +1422,16 @@ export async function evaluateCaptureCandidate(
         cropped.cropCanvas,
         cropped.cropCtx
       );
-      vectorF32 = bundle?.embedding ? toNormalizedFloat32Array(bundle.embedding) : null;
+      vectorF32 = bundle?.embedding
+        ? toNormalizedFloat32Array(bundle.embedding)
+        : null;
     }
   } catch {
     return {
       status: 'no_object',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1213,6 +1443,7 @@ export async function evaluateCaptureCandidate(
       status: 'no_object',
       boundingBox: cropped.normalizedBox,
       focusMetrics,
+      geometryPreview,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1236,6 +1467,7 @@ export async function evaluateCaptureCandidate(
         status: 'same_angle',
         boundingBox: cropped.normalizedBox,
         focusMetrics,
+        geometryPreview,
         vector: l2Normalize(vectorF32),
         sample: null,
         avgLuminance,
@@ -1248,6 +1480,7 @@ export async function evaluateCaptureCandidate(
     status: 'ready',
     boundingBox: cropped.normalizedBox,
     focusMetrics,
+    geometryPreview,
     vector: bundle?.embedding || l2Normalize(vectorF32),
     avgLuminance,
     isLowLight,
@@ -1262,6 +1495,7 @@ export async function evaluateCaptureCandidate(
             ...(bundle.structural_vec
               ? { structural_vec: bundle.structural_vec }
               : {}),
+            ...(bundle.orb_sig ? { orb_sig: bundle.orb_sig } : {}),
             thumb: bundle.thumb,
             isolated: false,
             segmented: false,
@@ -1271,15 +1505,32 @@ export async function evaluateCaptureCandidate(
 }
 
 /**
- * Captura manual/automática de un lado en `Aprender` con auto-recorte inteligente por saliencia:
- * extrae miniatura recortada + embedding normalizado + 2 variantes sintéticas de luz + descriptor 64D.
+ * Captura un lado en `Aprender` con verificación previa de nitidez (reintento breve de 55 ms
+ * si el frame exacto salió movido) + rectificación automática de perspectiva + CLAHE CIELAB.
  */
 export async function captureManualReferenceShot(
   videoElement,
-  { angleLabel = 'Frontal (0°)', cropMode = 'auto' } = {}
+  { angleLabel = 'Frontal (0°)', cropMode = 'auto', waitForSharpness = true } = {}
 ) {
+  if (!videoElement) return null;
+
+  if (waitForSharpness && videoElement.videoWidth && cropMode !== 'full') {
+    const preCrop = cropGuidedRoiToCanvas(videoElement, {
+      roiRatio: GUIDED_ROI_RATIO,
+    });
+    if (preCrop) {
+      const sharp = measureCanvasSharpness(preCrop.cropCanvas);
+      if (sharp.sharpnessScore < DEFAULT_MIN_SHARPNESS_SCORE) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+    }
+  }
+
   return buildReferenceSampleFromSource(videoElement, {
     angle: angleLabel,
     cropMode,
   });
 }
+
+// Compatibilidad: conservar alias exportado
+export { autoCropFocusedObject };

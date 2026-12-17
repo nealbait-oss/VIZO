@@ -18,6 +18,7 @@ import {
   Barcode,
   Plus,
   Sparkles,
+  Bug,
 } from 'lucide-react';
 import { getProductReferenceEmbeddings } from '../../lib/visionCache';
 import { useCameraStream } from '../../hooks/useCameraStream';
@@ -27,7 +28,9 @@ import {
   triggerBarcodeLockFeedback,
 } from '../../lib/soundEffects';
 
+const IS_DEV = Boolean(import.meta.env?.DEV);
 const GUIDED_ROI_RATIO = 0.62;
+const LEARN_CAPTURE_ROI_RATIO = 0.74;
 const INFERENCE_INTERVAL_MS = 180;
 const OCR_COOLDOWN_MS = 2500;
 const OCR_CACHE_TTL_MS = 4500;
@@ -115,7 +118,12 @@ const EscanerTab = React.memo(function EscanerTab({
   const [isLowLight, setIsLowLight] = useState(false);
   const [lastUndo, setLastUndo] = useState(null);
   const [flashPulse, setFlashPulse] = useState(false);
+  const [debugMode, setDebugMode] = useState(false);
+  const [debugTelemetry, setDebugTelemetry] = useState(null);
 
+  const debugModeRef = useRef(debugMode);
+  debugModeRef.current = debugMode;
+  const lastDebugLogRef = useRef(0);
   const directionModeRef = useRef(directionMode);
   directionModeRef.current = directionMode;
   const autoBurstRef = useRef(autoBurst);
@@ -285,14 +293,31 @@ const EscanerTab = React.memo(function EscanerTab({
             ? ocrCacheRef.current.tokens
             : [];
 
+        const isDebug = IS_DEV && debugModeRef.current;
         const result = await visionMod.analyzeFrameForProduct(
           videoEl,
           productsRef.current,
-          { ocrTokens: ocrFresh }
+          { ocrTokens: ocrFresh, debug: isDebug }
         );
         if (!active || !result) return;
 
         setIsLowLight(Boolean(result.isLowLight));
+        if (isDebug && result.debugInfo) {
+          setDebugTelemetry(result.debugInfo);
+          if (now - lastDebugLogRef.current >= 1500) {
+            lastDebugLogRef.current = now;
+            console.debug('[VIZO][VisionDebug][Scan]', {
+              method: result.debugInfo.method,
+              candidate: result.debugInfo.candidateName,
+              confidence: Math.round((result.confidence || 0) * 100),
+              semantic: Math.round((result.debugInfo.semanticSim || 0) * 100),
+              struct: Math.round((result.debugInfo.structuralSim || 0) * 100),
+              orb: Math.round((result.debugInfo.orbSim || 0) * 100),
+              margin: Number((result.debugInfo.margin || 0).toFixed(3)),
+              latencyMs: result.debugInfo.latencyMs,
+            });
+          }
+        }
 
         // Disparo OCR asíncrono en banda intermedia sin frenar la cámara
         if (
@@ -617,8 +642,66 @@ const EscanerTab = React.memo(function EscanerTab({
             >
               <ImagePlus className="w-4 h-4" />
             </button>
+
+            {IS_DEV && (
+              <button
+                type="button"
+                onClick={() => setDebugMode((v) => !v)}
+                aria-label="Modo depuración visión"
+                className={`w-11 h-11 rounded-2xl border flex items-center justify-center transition active:scale-95 ${
+                  debugMode
+                    ? 'bg-sky-400 border-sky-300 text-black'
+                    : 'bg-[#050505]/90 border-white/[0.12] text-sky-300'
+                }`}
+              >
+                <Bug className="w-4 h-4" />
+              </button>
+            )}
           </div>
         </div>
+
+        {/* Overlay SVG de contorno / perspectiva en modo depuración (solo DEV) */}
+        {IS_DEV && debugMode && cameraActive && debugTelemetry && (
+          <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
+            <svg
+              viewBox="0 0 1 1"
+              preserveAspectRatio="none"
+              style={{
+                width: `${Math.round(
+                  roiPixelSize * (LEARN_CAPTURE_ROI_RATIO / GUIDED_ROI_RATIO)
+                )}px`,
+                height: `${Math.round(
+                  roiPixelSize * (LEARN_CAPTURE_ROI_RATIO / GUIDED_ROI_RATIO)
+                )}px`,
+              }}
+              className="overflow-visible"
+            >
+              {debugTelemetry.cropBoxInRoi && (
+                <rect
+                  x={debugTelemetry.cropBoxInRoi.x}
+                  y={debugTelemetry.cropBoxInRoi.y}
+                  width={debugTelemetry.cropBoxInRoi.width}
+                  height={debugTelemetry.cropBoxInRoi.height}
+                  fill="none"
+                  stroke="#38BDF8"
+                  strokeWidth="0.008"
+                  strokeDasharray="0.025 0.015"
+                />
+              )}
+              {Array.isArray(debugTelemetry.quadInRoi) &&
+                debugTelemetry.quadInRoi.length === 4 && (
+                  <polygon
+                    points={debugTelemetry.quadInRoi
+                      .map((pt) => `${pt.x},${pt.y}`)
+                      .join(' ')}
+                    fill="rgba(16,185,129,0.12)"
+                    stroke="#10B981"
+                    strokeWidth="0.012"
+                  />
+                )}
+            </svg>
+          </div>
+        )}
 
         {/* Guía visual minimalista de enfoque central (esquineros limpios + punto central) */}
         {cameraActive && (
@@ -716,6 +799,51 @@ const EscanerTab = React.memo(function EscanerTab({
           className="hidden"
         />
       </div>
+
+      {/* Telemetría visual de depuración en vivo (solo import.meta.env.DEV) */}
+      {IS_DEV && debugMode && debugTelemetry && (
+        <div className="rounded-2xl bg-[#121215] border border-sky-400/30 p-2.5 flex items-center gap-3 text-[11px] font-mono">
+          {debugTelemetry.normalizedPreviewUrl && (
+            <img
+              src={debugTelemetry.normalizedPreviewUrl}
+              alt="CLAHE-LAB"
+              className="w-12 h-12 rounded-xl object-cover border border-white/[0.1] shrink-0"
+            />
+          )}
+          <div className="min-w-0 flex-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-zinc-300">
+            <span className="truncate">
+              Cand:{' '}
+              <strong className="text-[#13C27B]">
+                {debugTelemetry.candidateName || '—'}
+              </strong>
+            </span>
+            <span>
+              Margen:{' '}
+              <strong
+                className={
+                  debugTelemetry.ambiguousMargin
+                    ? 'text-amber-300'
+                    : 'text-white'
+                }
+              >
+                {Number(debugTelemetry.margin || 0).toFixed(3)}
+              </strong>
+            </span>
+            <span>
+              Sem/LAB/ORB:{' '}
+              <strong>
+                {Math.round((debugTelemetry.semanticSim || 0) * 100)}/
+                {Math.round((debugTelemetry.structuralSim || 0) * 100)}/
+                {Math.round((debugTelemetry.orbSim || 0) * 100)}
+              </strong>
+            </span>
+            <span>
+              {debugTelemetry.method} • {debugTelemetry.latencyMs}ms • Y
+              {Math.round(debugTelemetry.avgLuminance || 0)}
+            </span>
+          </div>
+        </div>
+      )}
 
       {/* Código no registrado: acceso directo de 1 toque al asistente unificado */}
       {unregisteredBarcode && !lockedProduct && (

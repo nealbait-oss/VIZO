@@ -13,6 +13,7 @@ import {
   Plus,
   Crop,
   Maximize2,
+  Bug,
 } from 'lucide-react';
 import {
   MAX_REFERENCE_ANGLES,
@@ -28,9 +29,12 @@ import {
   triggerBarcodeLockFeedback,
 } from '../../lib/soundEffects';
 
+const IS_DEV = Boolean(import.meta.env?.DEV);
 const GUIDED_ROI_RATIO = 0.62;
+const LEARN_CAPTURE_ROI_RATIO = 0.74;
 const CAPTURE_TICK_MS = 180;
-const STABLE_CAPTURE_MS = 900;
+const PRE_LOCK_STABLE_MS = 450;
+const COUNTDOWN_DURATION_MS = 3000;
 const BARCODE_POLL_MS = 160;
 
 function extractInitialSlots(product) {
@@ -88,11 +92,14 @@ const AprenderTab = React.memo(function AprenderTab({
     const firstEmpty = initial.findIndex((s) => !s);
     return firstEmpty >= 0 ? firstEmpty : 0;
   });
-  const [captureStatus, setCaptureStatus] = useState('loading'); // loading | unfocused | unstable | same_angle | ready | capturing
+  const [captureStatus, setCaptureStatus] = useState('loading'); // loading | unfocused | unstable | motion_warning | same_angle | ready | countdown | capturing | completed
+  const [countdownSec, setCountdownSec] = useState(null);
   const [stableProgress, setStableProgress] = useState(0);
   const [isLowLight, setIsLowLight] = useState(false);
   const [roiPixelSize, setRoiPixelSize] = useState(172);
   const [capturingManual, setCapturingManual] = useState(false);
+  const [debugMode, setDebugMode] = useState(false);
+  const [debugTelemetry, setDebugTelemetry] = useState(null);
 
   // Paso 3: Guardado / Listo
   const [saving, setSaving] = useState(false);
@@ -106,13 +113,31 @@ const AprenderTab = React.memo(function AprenderTab({
   const visionModRef = useRef(null);
   const prevGrayRef = useRef(null);
   const stableStartRef = useRef(0);
+  const countdownStartRef = useRef(null);
+  const lastCountdownSecRef = useRef(null);
+  const motionWarnUntilRef = useRef(0);
   const tickInFlightRef = useRef(false);
+  const debugModeRef = useRef(debugMode);
+  debugModeRef.current = debugMode;
   const slotsRef = useRef(slots);
   slotsRef.current = slots;
   const activeSlotRef = useRef(activeSlotIdx);
   activeSlotRef.current = activeSlotIdx;
   const savingRef = useRef(saving);
   savingRef.current = saving;
+
+  const resetCaptureTimers = useCallback((nextStatus = 'unfocused') => {
+    stableStartRef.current = 0;
+    countdownStartRef.current = null;
+    lastCountdownSecRef.current = null;
+    motionWarnUntilRef.current = 0;
+    prevGrayRef.current = null;
+    setCountdownSec(null);
+    setStableProgress(0);
+    if (nextStatus) {
+      setCaptureStatus(nextStatus);
+    }
+  }, []);
 
   // Resincronizar si se abre el asistente con otro producto o SKU
   useEffect(() => {
@@ -133,7 +158,8 @@ const AprenderTab = React.memo(function AprenderTab({
     setStep(initialProduct ? 2 : 1);
     setSavedSummary(null);
     setBarcodeScannerOpen(false);
-  }, [initialProduct, initialSku]);
+    resetCaptureTimers('loading');
+  }, [initialProduct, initialSku, resetCaptureTimers]);
 
   const cameraAllowed = cameraPermission !== 'denied';
 
@@ -257,7 +283,14 @@ const AprenderTab = React.memo(function AprenderTab({
         const validBaseSamples = (Array.isArray(finalSlots) ? finalSlots : [])
           .filter(Boolean)
           .slice(0, MAX_REFERENCE_ANGLES)
-          .map(({ _fullFrameThumb, _cropMode, ...cleanSample }) => cleanSample);
+          .map(
+            ({
+              _fullFrameThumb,
+              _cropMode,
+              _debugNormalizedThumb,
+              ...cleanSample
+            }) => cleanSample
+          );
 
         const adaptiveSamples = Array.isArray(initialProduct?.visual_samples)
           ? initialProduct.visual_samples.filter((s) => s?.adaptive)
@@ -327,9 +360,24 @@ const AprenderTab = React.memo(function AprenderTab({
       nextSlots[slotIndex] = sample;
       slotsRef.current = nextSlots;
       setSlots(nextSlots);
-      stableStartRef.current = 0;
-      setStableProgress(0);
-      prevGrayRef.current = null;
+      resetCaptureTimers(null);
+
+      if (IS_DEV && debugModeRef.current) {
+        console.debug('[VIZO][VisionDebug][Learn]', {
+          angle: sample.angle,
+          method: sample.perspective_meta?.method,
+          skew_deg: sample.perspective_meta?.skew_deg,
+          sharpness: sample.perspective_meta?.sharpness,
+          avg_luma: sample.perspective_meta?.avg_luma,
+        });
+        setDebugTelemetry((prev) => ({
+          ...(prev || {}),
+          lastCaptureMethod: sample.perspective_meta?.method || 'contour_bbox',
+          lastCaptureSharpness: sample.perspective_meta?.sharpness ?? 0,
+          normalizedPreviewUrl:
+            sample._debugNormalizedThumb || prev?.normalizedPreviewUrl || '',
+        }));
+      }
 
       triggerAngleStepSound(slotIndex);
 
@@ -337,25 +385,25 @@ const AprenderTab = React.memo(function AprenderTab({
       if (nextEmptyIdx === -1) {
         triggerScanConfirmFeedback();
         setCaptureStatus('completed');
-        showToast?.('4/4 lados capturados • Revisa los recortes o guarda');
+        showToast?.('4/4 lados capturados • Revisa la perspectiva o guarda');
       } else {
         setActiveSlotIdx(nextEmptyIdx);
       }
     },
-    [showToast]
+    [resetCaptureTimers, showToast]
   );
 
-  const handleRetakeSlot = useCallback((idx) => {
-    const nextSlots = [...slotsRef.current];
-    nextSlots[idx] = null;
-    slotsRef.current = nextSlots;
-    setSlots(nextSlots);
-    stableStartRef.current = 0;
-    setStableProgress(0);
-    prevGrayRef.current = null;
-    setCaptureStatus('unfocused');
-    setActiveSlotIdx(idx);
-  }, []);
+  const handleRetakeSlot = useCallback(
+    (idx) => {
+      const nextSlots = [...slotsRef.current];
+      nextSlots[idx] = null;
+      slotsRef.current = nextSlots;
+      setSlots(nextSlots);
+      resetCaptureTimers('unfocused');
+      setActiveSlotIdx(idx);
+    },
+    [resetCaptureTimers]
+  );
 
   const handleToggleSlotCropMode = useCallback(
     async (idx) => {
@@ -393,17 +441,19 @@ const AprenderTab = React.memo(function AprenderTab({
     [showToast]
   );
 
-  // Bucle de evaluación de estabilidad, foco Sobel y autocaptura en Paso 2
+  // Bucle de evaluación de nitidez (Laplaciano+Tenengrad), estabilidad y cuenta regresiva 3s ("quédate quieto")
   useEffect(() => {
     if (step !== 2 || !captureCamActive || saving) return undefined;
     let active = true;
 
     const runCaptureTick = async () => {
       if (!active || tickInFlightRef.current || savingRef.current) return;
-      // Si los 4 lados ya tienen foto (o el activo ya fue capturado tras completar 4/4), pausar autocaptura
       if (slotsRef.current.every(Boolean)) {
         setCaptureStatus('completed');
         stableStartRef.current = 0;
+        countdownStartRef.current = null;
+        lastCountdownSecRef.current = null;
+        setCountdownSec(null);
         setStableProgress(0);
         return;
       }
@@ -416,52 +466,146 @@ const AprenderTab = React.memo(function AprenderTab({
       const previousEmbeddings = slotsRef.current
         .map((s, idx) => (idx !== curSlot ? s?.embedding : null))
         .filter((v) => Array.isArray(v) && v.length > 0);
+      const isDebug = IS_DEV && debugModeRef.current;
 
       tickInFlightRef.current = true;
       try {
+        // Fase B: Ya dentro de la cuenta regresiva de 3 segundos ("quédate quieto")
+        if (countdownStartRef.current !== null) {
+          const checkRes = await visionMod.evaluateCaptureCandidate(videoEl, [], {
+            angleLabel: angleMeta.label,
+            prevGrayRef,
+            skipSimilarityCheck: true,
+            skipEmbedding: true,
+            skipThumb: true,
+            inspectGeometry: isDebug,
+          });
+          if (!active || !checkRes) return;
+
+          setIsLowLight(Boolean(checkRes.isLowLight));
+          if (isDebug) {
+            setDebugTelemetry((prev) => ({
+              ...(prev || {}),
+              sharpnessScore: checkRes.focusMetrics?.sharpnessScore ?? 0,
+              laplacianVar: checkRes.focusMetrics?.laplacianVar ?? 0,
+              tenengradScore: checkRes.focusMetrics?.tenengradScore ?? 0,
+              motionDiff: checkRes.focusMetrics?.motionDiff ?? 0,
+              avgLuminance: checkRes.avgLuminance ?? 128,
+              geometryPreview: checkRes.geometryPreview || null,
+            }));
+          }
+
+          const fm = checkRes.focusMetrics;
+          if (fm?.isBrusqueMotion || (fm && !fm.isFocused)) {
+            countdownStartRef.current = null;
+            stableStartRef.current = 0;
+            lastCountdownSecRef.current = null;
+            motionWarnUntilRef.current = Date.now() + 950;
+            setCountdownSec(null);
+            setStableProgress(0);
+            setCaptureStatus('motion_warning');
+            return;
+          }
+
+          const elapsed = Date.now() - countdownStartRef.current;
+          const ratio = Math.min(1, elapsed / COUNTDOWN_DURATION_MS);
+          setStableProgress(ratio);
+
+          if (elapsed < COUNTDOWN_DURATION_MS) {
+            const remaining = Math.max(
+              1,
+              Math.min(3, Math.ceil((COUNTDOWN_DURATION_MS - elapsed) / 1000))
+            );
+            setCaptureStatus('countdown');
+            if (lastCountdownSecRef.current !== remaining) {
+              lastCountdownSecRef.current = remaining;
+              setCountdownSec(remaining);
+              try {
+                navigator.vibrate?.(25);
+              } catch {
+                // Ignorar si vibración no soportada
+              }
+            }
+            return;
+          }
+
+          setCountdownSec(null);
+          setCaptureStatus('capturing');
+          const fullShot = await visionMod.captureManualReferenceShot(videoEl, {
+            angleLabel: angleMeta.label,
+            waitForSharpness: true,
+          });
+          if (active && fullShot) {
+            commitCapturedSample(fullShot, curSlot);
+          } else {
+            countdownStartRef.current = null;
+            stableStartRef.current = 0;
+            lastCountdownSecRef.current = null;
+            setStableProgress(0);
+          }
+          return;
+        }
+
+        // Fase A: Pre-estabilización y verificación de ángulo nuevo antes de iniciar los 3 segundos
+        const skipEmbNow =
+          previousEmbeddings.length === 0 || stableStartRef.current !== 0;
+
         const res = await visionMod.evaluateCaptureCandidate(
           videoEl,
           previousEmbeddings,
           {
             angleLabel: angleMeta.label,
             prevGrayRef,
-            skipEmbedding: false,
+            skipEmbedding: skipEmbNow,
             skipThumb: true,
+            inspectGeometry: isDebug,
           }
         );
         if (!active || !res) return;
 
         setIsLowLight(Boolean(res.isLowLight));
-
-        if (res.status !== 'ready') {
-          stableStartRef.current = 0;
-          setStableProgress(0);
-          setCaptureStatus(res.status);
-          return;
+        if (isDebug) {
+          setDebugTelemetry((prev) => ({
+            ...(prev || {}),
+            sharpnessScore: res.focusMetrics?.sharpnessScore ?? 0,
+            laplacianVar: res.focusMetrics?.laplacianVar ?? 0,
+            tenengradScore: res.focusMetrics?.tenengradScore ?? 0,
+            motionDiff: res.focusMetrics?.motionDiff ?? 0,
+            avgLuminance: res.avgLuminance ?? 128,
+            geometryPreview: res.geometryPreview || null,
+          }));
         }
 
         const now = Date.now();
-        if (!stableStartRef.current) {
-          stableStartRef.current = now;
-        }
-        const elapsed = now - stableStartRef.current;
-        const ratio = Math.min(1, elapsed / STABLE_CAPTURE_MS);
-        setStableProgress(ratio);
-
-        if (ratio < 1) {
-          setCaptureStatus('ready');
+        if (res.status !== 'ready') {
+          stableStartRef.current = 0;
+          setStableProgress(0);
+          if (now < motionWarnUntilRef.current) {
+            setCaptureStatus('motion_warning');
+          } else {
+            setCaptureStatus(res.status);
+          }
           return;
         }
 
-        setCaptureStatus('capturing');
-        const fullShot = await visionMod.captureManualReferenceShot(videoEl, {
-          angleLabel: angleMeta.label,
-        });
-        if (active && fullShot) {
-          commitCapturedSample(fullShot, curSlot);
-        } else {
-          stableStartRef.current = 0;
+        if (!stableStartRef.current) {
+          stableStartRef.current = now;
+        }
+        const preElapsed = now - stableStartRef.current;
+
+        if (preElapsed >= PRE_LOCK_STABLE_MS) {
+          countdownStartRef.current = now;
+          lastCountdownSecRef.current = 3;
+          setCountdownSec(3);
           setStableProgress(0);
+          setCaptureStatus('countdown');
+          try {
+            navigator.vibrate?.(30);
+          } catch {
+            // Ignorar
+          }
+        } else {
+          setCaptureStatus('ready');
         }
       } catch {
         // Ignorar fallo de frame aislado
@@ -477,6 +621,7 @@ const AprenderTab = React.memo(function AprenderTab({
   const handleManualCapture = async () => {
     const videoEl = captureVideoRef.current;
     if (!videoEl || capturingManual || saving) return;
+    resetCaptureTimers(null);
     setCapturingManual(true);
     try {
       if (!visionModRef.current) {
@@ -487,7 +632,7 @@ const AprenderTab = React.memo(function AprenderTab({
       const angleMeta = PHOTO_ANGLES[curSlot] || PHOTO_ANGLES[0];
       const shot = await visionModRef.current.captureManualReferenceShot(
         videoEl,
-        { angleLabel: angleMeta.label }
+        { angleLabel: angleMeta.label, waitForSharpness: true }
       );
       if (shot) {
         commitCapturedSample(shot, curSlot);
@@ -546,6 +691,7 @@ const AprenderTab = React.memo(function AprenderTab({
     setSlots([null, null, null, null]);
     setActiveSlotIdx(0);
     setSavedSummary(null);
+    resetCaptureTimers('loading');
     setStep(1);
   };
 
@@ -553,16 +699,26 @@ const AprenderTab = React.memo(function AprenderTab({
 
   const guidanceText =
     captureStatus === 'capturing'
-      ? 'Capturando...'
+      ? 'Rectificando perspectiva...'
+      : captureStatus === 'countdown' && countdownSec !== null
+      ? `¡Quédate quieto! Foto en ${countdownSec}...`
+      : captureStatus === 'motion_warning'
+      ? 'Movimiento detectado, quédate quieto'
       : captureStatus === 'ready'
-      ? 'Mantén firme...'
+      ? 'Enfoque detectado, mantén firme...'
       : captureStatus === 'same_angle'
       ? 'Gira el producto a un lado distinto'
       : captureStatus === 'unstable'
       ? 'Estabilizando imagen...'
       : captureStatus === 'unfocused'
       ? 'Enfoca el objeto dentro del cuadro'
+      : captureStatus === 'completed'
+      ? '4/4 lados listos'
       : 'Preparando visión IA...';
+
+  const debugRoiPixelSize = Math.round(
+    roiPixelSize * (LEARN_CAPTURE_ROI_RATIO / GUIDED_ROI_RATIO)
+  );
 
   return (
     <div className="space-y-4 pb-6">
@@ -839,8 +995,67 @@ const AprenderTab = React.memo(function AprenderTab({
                 >
                   <ImagePlus className="w-4 h-4" />
                 </button>
+
+                {IS_DEV && (
+                  <button
+                    type="button"
+                    onClick={() => setDebugMode((v) => !v)}
+                    aria-label="Modo depuración visión"
+                    className={`w-11 h-11 rounded-2xl border flex items-center justify-center active:scale-95 transition ${
+                      debugMode
+                        ? 'bg-sky-400 border-sky-300 text-black'
+                        : 'bg-[#050505]/90 border-white/[0.12] text-sky-300'
+                    }`}
+                  >
+                    <Bug className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </div>
+
+            {/* Overlay SVG de depuración visual solo en desarrollo */}
+            {IS_DEV &&
+              debugMode &&
+              captureCamActive &&
+              debugTelemetry?.geometryPreview && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
+                  <svg
+                    viewBox="0 0 1 1"
+                    preserveAspectRatio="none"
+                    style={{
+                      width: `${debugRoiPixelSize}px`,
+                      height: `${debugRoiPixelSize}px`,
+                    }}
+                    className="overflow-visible"
+                  >
+                    {debugTelemetry.geometryPreview.cropBoxInRoi && (
+                      <rect
+                        x={debugTelemetry.geometryPreview.cropBoxInRoi.x}
+                        y={debugTelemetry.geometryPreview.cropBoxInRoi.y}
+                        width={debugTelemetry.geometryPreview.cropBoxInRoi.width}
+                        height={
+                          debugTelemetry.geometryPreview.cropBoxInRoi.height
+                        }
+                        fill="none"
+                        stroke="#38BDF8"
+                        strokeWidth="0.008"
+                        strokeDasharray="0.025 0.015"
+                      />
+                    )}
+                    {Array.isArray(debugTelemetry.geometryPreview.quadInRoi) &&
+                      debugTelemetry.geometryPreview.quadInRoi.length === 4 && (
+                        <polygon
+                          points={debugTelemetry.geometryPreview.quadInRoi
+                            .map((pt) => `${pt.x},${pt.y}`)
+                            .join(' ')}
+                          fill="rgba(16,185,129,0.12)"
+                          stroke="#10B981"
+                          strokeWidth="0.012"
+                        />
+                      )}
+                  </svg>
+                </div>
+              )}
 
             {captureCamActive && (
               <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -849,14 +1064,26 @@ const AprenderTab = React.memo(function AprenderTab({
                     width: `${roiPixelSize}px`,
                     height: `${roiPixelSize}px`,
                   }}
-                  className={`rounded-3xl border-2 transition-colors ${
-                    captureStatus === 'ready' || captureStatus === 'capturing'
+                  className={`rounded-3xl border-2 flex items-center justify-center transition-colors ${
+                    captureStatus === 'countdown' ||
+                    captureStatus === 'ready' ||
+                    captureStatus === 'capturing'
                       ? 'border-[#10B981] shadow-[0_0_24px_rgba(16,185,129,0.3)]'
+                      : captureStatus === 'motion_warning'
+                      ? 'border-amber-400'
                       : captureStatus === 'same_angle'
                       ? 'border-amber-400 border-dashed'
                       : 'border-white/35'
                   }`}
-                />
+                >
+                  {captureStatus === 'countdown' && countdownSec !== null && (
+                    <div className="w-16 h-16 rounded-full bg-[#050505]/95 border-2 border-[#10B981] flex items-center justify-center shadow-lg">
+                      <span className="text-3xl font-mono font-bold text-[#10B981]">
+                        {countdownSec}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -895,12 +1122,59 @@ const AprenderTab = React.memo(function AprenderTab({
             />
           </div>
 
-          {/* 4 ranuras de ángulos con vista previa del auto-recorte y controles discretos */}
+          {/* Telemetría visual de depuración (solo import.meta.env.DEV) */}
+          {IS_DEV && debugMode && debugTelemetry && (
+            <div className="rounded-2xl bg-[#121215] border border-sky-400/30 p-2.5 flex items-center gap-3 text-[11px] font-mono">
+              {(debugTelemetry.normalizedPreviewUrl ||
+                slots[activeSlotIdx]?._debugNormalizedThumb) && (
+                <img
+                  src={
+                    debugTelemetry.normalizedPreviewUrl ||
+                    slots[activeSlotIdx]?._debugNormalizedThumb
+                  }
+                  alt="CLAHE-LAB"
+                  className="w-12 h-12 rounded-xl object-cover border border-white/[0.1] shrink-0"
+                />
+              )}
+              <div className="min-w-0 flex-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-zinc-300">
+                <span>
+                  Nitidez:{' '}
+                  <strong className="text-[#13C27B]">
+                    {Number(debugTelemetry.sharpnessScore || 0).toFixed(1)}
+                  </strong>
+                </span>
+                <span>
+                  Mov:{' '}
+                  <strong>
+                    {Number(debugTelemetry.motionDiff || 0).toFixed(1)}
+                  </strong>
+                </span>
+                <span>
+                  Luz Y:{' '}
+                  <strong>{Math.round(debugTelemetry.avgLuminance || 0)}</strong>
+                </span>
+                <span className="truncate">
+                  Geo:{' '}
+                  <strong className="text-sky-300">
+                    {debugTelemetry.geometryPreview?.method ||
+                      debugTelemetry.lastCaptureMethod ||
+                      '—'}
+                  </strong>
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* 4 ranuras de ángulos con vista previa de perspectiva/auto-recorte */}
           <div className="grid grid-cols-4 gap-2">
             {PHOTO_ANGLES.map((angle, idx) => {
               const sample = slots[idx];
               const isSelected = activeSlotIdx === idx;
               const isFullMode = sample?._cropMode === 'full';
+              const isPerspWarped =
+                !isFullMode &&
+                (sample?.perspective_meta?.method === 'quad_warp' ||
+                  sample?.perspective_meta?.method === 'oriented_bbox');
               return (
                 <div
                   key={angle.index}
@@ -915,8 +1189,7 @@ const AprenderTab = React.memo(function AprenderTab({
                   <button
                     type="button"
                     onClick={() => {
-                      stableStartRef.current = 0;
-                      setStableProgress(0);
+                      resetCaptureTimers('unfocused');
                       setActiveSlotIdx(idx);
                     }}
                     className="w-full text-left active:scale-95 transition"
@@ -935,7 +1208,7 @@ const AprenderTab = React.memo(function AprenderTab({
                       )}
                       {sample && (
                         <span className="absolute top-1 left-1 px-1 py-0.5 rounded bg-black/80 text-[8px] font-semibold uppercase tracking-wider text-[#13C27B]">
-                          {isFullMode ? 'Full' : 'IA'}
+                          {isFullMode ? 'Full' : isPerspWarped ? 'Persp' : 'IA'}
                         </span>
                       )}
                       {sample && (

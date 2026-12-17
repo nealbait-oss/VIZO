@@ -278,9 +278,110 @@ function getVectorFingerprint(vec) {
   )}:${Math.round((Number(vec[len - 1]) || 0) * 1e4)}`;
 }
 
+function bytesToBase64(bytes) {
+  if (typeof btoa === 'function') {
+    let bin = '';
+    const chunk = 0x4000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(
+        null,
+        bytes.subarray(i, Math.min(bytes.length, i + chunk))
+      );
+    }
+    return btoa(bin);
+  }
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString(
+      'base64'
+    );
+  }
+  return '';
+}
+
+function base64ToBytes(b64) {
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(b64, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new Uint8Array(0);
+}
+
 /**
- * Caché local en RAM + respaldo persistente con escritura debounced (300 ms) en localStorage
- * para evitar bloquear el hilo principal durante escaneos continuos.
+ * Serializa un vector L2-normalizado en Base64 Int16 (`i16:...`, ~70% menor tamaño que JSON)
+ * o Float32 (`f32:...`) si supera el rango [-1, 1].
+ */
+export function encodeCompactVector(vec) {
+  if (!vec || typeof vec.length !== 'number' || vec.length === 0) return null;
+  let maxAbs = 0;
+  for (let i = 0; i < vec.length; i += 1) {
+    const a = Math.abs(Number(vec[i]) || 0);
+    if (a > maxAbs) maxAbs = a;
+  }
+
+  if (maxAbs <= 1.0005) {
+    const i16 = new Int16Array(vec.length);
+    for (let i = 0; i < vec.length; i += 1) {
+      const v = Math.max(-1, Math.min(1, Number(vec[i]) || 0));
+      i16[i] = Math.round(v * 32767);
+    }
+    const bytes = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength);
+    const encoded = bytesToBase64(bytes);
+    return encoded ? `i16:${encoded}` : Array.from(vec);
+  }
+
+  const f32 = Float32Array.from(vec);
+  const bytes = new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+  const encoded = bytesToBase64(bytes);
+  return encoded ? `f32:${encoded}` : Array.from(vec);
+}
+
+/**
+ * Decodifica un vector compacto (`i16:...` / `f32:...`) o un Array JSON heredado a `number[]`.
+ */
+export function decodeCompactVector(raw) {
+  if (Array.isArray(raw)) {
+    return raw.length > 0 && typeof raw[0] === 'number' ? raw : [];
+  }
+  if (typeof raw !== 'string') return [];
+
+  if (raw.startsWith('i16:')) {
+    const bytes = base64ToBytes(raw.slice(4));
+    if (bytes.byteLength < 2 || bytes.byteLength % 2 !== 0) return [];
+    const aligned =
+      bytes.byteOffset % 2 === 0
+        ? new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2)
+        : new Int16Array(bytes.slice().buffer);
+    const out = new Array(aligned.length);
+    for (let i = 0; i < aligned.length; i += 1) {
+      out[i] = Math.round((aligned[i] / 32767) * 1e4) / 1e4;
+    }
+    return out;
+  }
+
+  if (raw.startsWith('f32:')) {
+    const bytes = base64ToBytes(raw.slice(4));
+    if (bytes.byteLength < 4 || bytes.byteLength % 4 !== 0) return [];
+    const aligned =
+      bytes.byteOffset % 4 === 0
+        ? new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)
+        : new Float32Array(bytes.slice().buffer);
+    return Array.from(aligned);
+  }
+
+  return [];
+}
+
+/**
+ * Caché local en RAM + respaldo persistente compacto (Base64 Int16/Float32, debounced 300 ms)
+ * en localStorage para evitar cuota excedida o bloqueos durante escaneos continuos.
  */
 const EMBEDDINGS_FLUSH_DEBOUNCE_MS = 300;
 let memoryEmbeddingsCache = null;
@@ -298,10 +399,15 @@ function flushEmbeddingsCacheToStorage() {
   if (!memoryEmbeddingsCache) return;
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(
-      LOCAL_EMBEDDINGS_CACHE_KEY,
-      JSON.stringify(memoryEmbeddingsCache)
-    );
+    const packed = {};
+    for (const [productId, vecList] of Object.entries(memoryEmbeddingsCache)) {
+      if (!Array.isArray(vecList) || vecList.length === 0) continue;
+      const compactList = vecList.map(encodeCompactVector).filter(Boolean);
+      if (compactList.length > 0) {
+        packed[productId] = compactList;
+      }
+    }
+    localStorage.setItem(LOCAL_EMBEDDINGS_CACHE_KEY, JSON.stringify(packed));
   } catch {
     // Ignorar si almacenamiento lleno
   }
@@ -340,8 +446,19 @@ export function readEmbeddingsCacheMap() {
       return memoryEmbeddingsCache;
     }
     const parsed = JSON.parse(raw);
-    memoryEmbeddingsCache =
-      parsed && typeof parsed === 'object' ? parsed : {};
+    const decoded = {};
+    if (parsed && typeof parsed === 'object') {
+      for (const [productId, list] of Object.entries(parsed)) {
+        if (!Array.isArray(list)) continue;
+        const vecs = list
+          .map(decodeCompactVector)
+          .filter((v) => Array.isArray(v) && v.length > 0);
+        if (vecs.length > 0) {
+          decoded[productId] = vecs;
+        }
+      }
+    }
+    memoryEmbeddingsCache = decoded;
     return memoryEmbeddingsCache;
   } catch {
     memoryEmbeddingsCache = {};
@@ -585,6 +702,32 @@ export function getProductStructuralVectors(product) {
 }
 
 /**
+ * Obtiene las firmas espaciales binarias ORB/BRIEF-Lite de 128 bits (`Uint32Array(4)`)
+ * almacenadas en las muestras visuales del producto.
+ */
+export function getProductOrbSignatures(product) {
+  if (!product || !Array.isArray(product.visual_samples)) return [];
+  const list = [];
+  for (const sample of product.visual_samples) {
+    const raw = sample?.orb_sig;
+    if (raw && raw.length === 4) {
+      const sig = new Uint32Array(4);
+      let valid = true;
+      for (let i = 0; i < 4; i += 1) {
+        const val = Number(raw[i]);
+        if (!Number.isFinite(val)) {
+          valid = false;
+          break;
+        }
+        sig[i] = val >>> 0;
+      }
+      if (valid) list.push(sig);
+    }
+  }
+  return list;
+}
+
+/**
  * Divide las referencias del producto en hasta 4 anclas base (con sus variantes sintéticas de luz)
  * y hasta 4 vectores adaptativos.
  */
@@ -814,12 +957,19 @@ export function buildCatalogVisionIndex(products = []) {
       if (f32) structVectors.push(f32);
     }
 
-    if (refVectors.length > 0 || structVectors.length > 0) {
+    const orbVectors = getProductOrbSignatures(product);
+
+    if (
+      refVectors.length > 0 ||
+      structVectors.length > 0 ||
+      orbVectors.length > 0
+    ) {
       const keywords = getProductOcrKeywords(product);
       entries.push({
         product,
         refVectors,
         structVectors,
+        orbVectors,
         ocrTokenSet: new Set(keywords),
       });
     }

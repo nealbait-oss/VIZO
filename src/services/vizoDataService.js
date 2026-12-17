@@ -88,6 +88,39 @@ function extractEmbeddingVectorsFromSamples(samples = [], explicitEmbedding) {
   return collectEmbeddingsFromSamples(samples);
 }
 
+function sanitizePerspectiveMeta(meta) {
+  if (!meta || typeof meta !== 'object') return null;
+  const cleanQuad = Array.isArray(meta.quad) && meta.quad.length === 4
+    ? meta.quad
+        .filter((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y))
+        .map((p) => ({
+          x: Math.round(p.x * 1000) / 1000,
+          y: Math.round(p.y * 1000) / 1000,
+        }))
+    : null;
+  const cleanBox =
+    meta.box &&
+    typeof meta.box === 'object' &&
+    Number.isFinite(meta.box.width) &&
+    Number.isFinite(meta.box.height)
+      ? {
+          x: Math.round((meta.box.x || 0) * 1000) / 1000,
+          y: Math.round((meta.box.y || 0) * 1000) / 1000,
+          width: Math.round(meta.box.width * 1000) / 1000,
+          height: Math.round(meta.box.height * 1000) / 1000,
+        }
+      : null;
+  return {
+    method: String(meta.method || 'contour_bbox'),
+    skew_deg: Number.isFinite(meta.skew_deg) ? Math.round(meta.skew_deg * 10) / 10 : 0,
+    sharpness: Number.isFinite(meta.sharpness) ? Math.round(meta.sharpness * 10) / 10 : 0,
+    avg_luma: Number.isFinite(meta.avg_luma) ? Math.round(meta.avg_luma) : 128,
+    clahe_applied: Boolean(meta.clahe_applied ?? true),
+    ...(cleanQuad && cleanQuad.length === 4 ? { quad: cleanQuad } : {}),
+    ...(cleanBox ? { box: cleanBox } : {}),
+  };
+}
+
 /**
  * Normaliza muestras visuales (hasta 4 anclas base con miniatura + variantes de luz sintética + 4 adaptativos LRU).
  */
@@ -103,6 +136,9 @@ function sanitizeVisualSamples(samples = []) {
         thumb,
       };
       delete clean.image_data;
+      delete clean._fullFrameThumb;
+      delete clean._cropMode;
+      delete clean._debugNormalizedThumb;
       if (Array.isArray(sample.light_embeddings)) {
         clean.light_embeddings = sample.light_embeddings
           .filter((v) => Array.isArray(v) && v.length > 0)
@@ -112,6 +148,22 @@ function sanitizeVisualSamples(samples = []) {
         clean.structural_vec = sample.structural_vec.filter(
           (n) => typeof n === 'number' && Number.isFinite(n)
         );
+      }
+      if (Array.isArray(sample.orb_sig) && sample.orb_sig.length === 4) {
+        const cleanOrb = sample.orb_sig.map((u) => (Number(u) || 0) >>> 0);
+        if (cleanOrb.length === 4) {
+          clean.orb_sig = cleanOrb;
+        }
+      } else {
+        delete clean.orb_sig;
+      }
+      if (sample.perspective_meta) {
+        const cleanMeta = sanitizePerspectiveMeta(sample.perspective_meta);
+        if (cleanMeta) {
+          clean.perspective_meta = cleanMeta;
+        } else {
+          delete clean.perspective_meta;
+        }
       }
       if (Array.isArray(sample.ocr_keywords) && sample.ocr_keywords.length > 0) {
         clean.ocr_keywords = normalizeOcrTokens(sample.ocr_keywords);
