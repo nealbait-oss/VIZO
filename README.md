@@ -1,8 +1,58 @@
-# VIZO — Conector Web & Plataforma de Inventario con Visión IA
+# VIZO — Plataforma de Inventario con Visión IA On-Device & Conector E-Commerce
 
-**VIZO** es una plataforma móvil y web de gestión de inventario, reconocimiento visual de productos con IA en el dispositivo y despacho de pedidos en tiempo real.
+[![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=white)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-6-646CFF?logo=vite&logoColor=white)](https://vitejs.dev/)
+[![Capacitor](https://img.shields.io/badge/Capacitor-Android_8-119EFF?logo=capacitor&logoColor=white)](https://capacitorjs.com/)
+[![Supabase](https://img.shields.io/badge/Supabase-Postgres_%7C_Realtime_%7C_Edge-3ECF8E?logo=supabase&logoColor=white)](https://supabase.com/)
+[![Vision](https://img.shields.io/badge/Vision_IA-Zero--GC_~11ms%2Fframe-10B981)](#arquitectura-y-motor-de-visión-por-computadora)
+[![Live Gateway](https://img.shields.io/badge/Gateway-vizoapp.vercel.app-000000?logo=vercel)](https://vizoapp.vercel.app)
 
-Este repositorio contiene tanto el **código fuente de VIZO** como la **guía oficial para desarrolladores web** que desean crear tiendas online, catálogos o landing pages y conectarlos directamente a un almacén de VIZO en cuestión de minutos.
+**VIZO** es una plataforma móvil (Android / PWA) y web de **gestión de inventario, reconocimiento visual de productos con IA en el dispositivo y despacho de pedidos en tiempo real**, acompañada de un **conector universal embebible (`vizo.js`)** que permite conectar cualquier tienda web externa a un almacén de VIZO en 1 sola línea sin backend propio.
+
+---
+
+## Capturas de la aplicación
+
+| Escáner IA en vivo | Inventario y stock | Pedidos web en tiempo real | Configuración multi-almacén |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/01-escaner.png" alt="Escáner IA de VIZO" width="210" /> | <img src="docs/screenshots/02-inventario.png" alt="Inventario de VIZO" width="210" /> | <img src="docs/screenshots/03-pedidos.png" alt="Pedidos en tiempo real de VIZO" width="210" /> | <img src="docs/screenshots/04-configuracion.png" alt="Configuración y notificaciones por almacén" width="210" /> |
+| Modo Entrada/Salida, ráfaga, código de barras y detección visual | Búsqueda, filtros, control de stock y publicación en web | Contacto rápido (Copiar/WhatsApp), entrega y seguimiento | Notificaciones push por almacén, código de equipo y tienda web |
+
+---
+
+## Arquitectura y Motor de Visión por Computadora
+
+El núcleo diferencial de VIZO es un **pipeline de visión artificial 100% *on-device*** escrito en JavaScript puro con búferes preasignados (**Zero-GC sobre `TypedArray`s**), diseñado para correr a **~10–13 ms/frame** en móviles sin depender de OpenCV/WASM ni enviar imágenes a servidores externos:
+
+```mermaid
+flowchart LR
+  A["Frame cámara 60 FPS"] --> B["Máscara de mano\n(YCbCr + CIELAB + BFS borde)"]
+  B --> C["Fondo 4-bordes + Otsu\n+ Convex Hull / approxPolyDP"]
+  C --> D["Homografía 3×3\n(warpPerspective 224×224)"]
+  D --> E["Normalización CLAHE 8×8\nen espacio CIELAB"]
+  E --> F["Fusión Multimodal\nMobileNetV3 + 64D + ORB-128"]
+  F --> G["Ranking por Similitud Coseno\n+ Pesos dinámicos por oclusión"]
+```
+
+### Aspectos técnicos clave
+- **Invarianza a iluminación y sombras (`src/utils/visionPreprocess.js`):** ecualización adaptativa **CLAHE 8×8 en espacio CIELAB** (canal `L*` con preservación proporcional de crominancia `a*`/`b*`), manteniendo alta similitud ante baja luz, sombra partida y contraluz.
+- **Control de nitidez antes de aprender (`computeRoiSharpnessMetrics`):** combinación de **Varianza del Laplaciano + Tenengrad** normalizada por exposición sobre el ROI central para descartar capturas borrosas en la cuenta regresiva de 3 s.
+- **Recorte y rectificación automática de perspectiva (`src/utils/visionPerspective.js`):** detección de contorno dominante, `approxPolyDP` y **transformación de perspectiva bilineal 3×3 (`quad_warp`)**, con *fallback* inteligente a caja orientada por PCA 2D (`oriented_bbox`) o `contour_bbox` para botellas/empaques curvos.
+- **Robustez ante mano humana y oclusión parcial:**
+  - Enmascaramiento de piel (`YCbCr` + `CIELAB`) propagado por **BFS desde los 4 bordes exteriores** con barrera de densidad de textura (evita falsos positivos en etiquetas color durazno/naranja que no tocan el borde).
+  - Neutralización de píxeles residuales de dedos antes de extraer *embeddings* y ajuste dinámico de pesos que prioriza **MobileNetV3** + pasada *center-crop* (`0.50`) cuando hay oclusión lateral.
+- **Caché compacta y velocidad:** compresión de vectores `Float32` a `Int16` en Base64 (>60% reducción en `localStorage` con fidelidad >0.9999) y suite automatizada de pruebas (`npm test`: **8/8 pruebas aprobadas**).
+
+---
+
+## Stack Tecnológico
+
+| Capa | Tecnologías |
+| :--- | :--- |
+| **Frontend & Mobile** | React 18, Vite 6, Tailwind CSS, Capacitor 8 (Android APK + PWA), IndexedDB (cola offline) |
+| **Visión Artificial & OCR** | MediaPipe Tasks Vision (`MobileNetV3-Small`), pipeline propio Zero-GC (`CLAHE-LAB`, Homografía 3×3, `ORB-128`, `YCbCr` Hand Mask), Tesseract.js |
+| **Backend & Realtime** | Supabase (PostgreSQL, Row Level Security, RPC `vizo_public_gateway`, Realtime WebSockets, Edge Functions Deno) |
+| **Notificaciones & Web SDK** | Firebase Cloud Messaging (FCM) con control por almacén, SDK embebible `public/vizo.js` desplegado en Vercel |
 
 ---
 
@@ -16,7 +66,7 @@ Con el conector universal **`vizo.js`** puedes conectar cualquier página web (H
 3. En la tarjeta **Tu tienda web**, copia tu **Llave de tienda** (ejemplo: `pub_xxxxxxxxxxxxxxxx`) o el script listo de 1 línea.
 4. *(Opcional)* En **Opciones avanzadas**, registra el dominio de tu página web (ej. `mitienda.com`).
 
-> **Nota:** Solo los productos que tengan activada la opción **"Mostrar en tienda"** en VIZO aparecerán al consultar el catálogo desde tu web.
+> **Nota:** Solo los productos que tengan activada la opción **"En web" / "Mostrar en tienda"** en VIZO aparecerán al consultar el catálogo desde tu web.
 
 ---
 
@@ -281,22 +331,7 @@ export function subscribeOrderStatus(orderCode, onStatusChange) {
 
 ---
 
-## Características principales de la app VIZO
-
-- **Visión Artificial en el dispositivo (MediaPipe MobileNetV3-Small):**
-  - Entrenamiento de 4 lados por producto con **Auto-Recorte Inteligente por Saliencia** (`autoCropFocusedObject`) y normalización de luz.
-  - Detección en tiempo real en la pestaña **Cámara** con guía de enfoque central y soporte de escaneo rápido para venta/despacho.
-- **Interfaz POS de 3 pestañas + Gestión de Almacenes:**
-  - **Cámara**, **Inventario** (con control de visibilidad en tienda web) y **Pedidos** (con ficha completa de entrega, contacto, pago y notas).
-  - Soporte multi-almacén con límite de hasta **3 almacenes activos por usuario** (creados o unidos mediante código).
-- **Cola Offline y Sincronización Automática:**
-  - Las operaciones realizadas sin conexión se encolan en IndexedDB y se sincronizan al recuperar internet.
-- **Notificaciones Push por Almacén (Android / FCM):**
-  - Control independiente para activar o silenciar alertas de nuevos pedidos por cada almacén desde **Configuración**.
-
----
-
-## Instalación local y desarrollo (Self-Hosting)
+## Instalación local, pruebas y compilación
 
 ### Requisitos
 - Node.js 18+
@@ -322,9 +357,12 @@ Ejecuta en el **SQL Editor** de Supabase:
 2. *(Si actualizas una base existente)* `supabase/orders_and_space_notifications.sql` y `supabase/limit_user_spaces.sql`.
 3. *(Opcional para push notifications)* Despliega la Edge Function `supabase/functions/notify-new-order`.
 
-### 3. Ejecutar en desarrollo o compilar
+### 3. Ejecutar, probar y compilar
 ```bash
-# Servidor local
+# Ejecutar pruebas unitarias del motor de visión (CLAHE, homografía, mano humana, latencia)
+npm test
+
+# Servidor local de desarrollo
 npm run dev
 
 # Build de producción web (genera dist/ y dist/vizo.js)
