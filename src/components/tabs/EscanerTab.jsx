@@ -119,6 +119,7 @@ const EscanerTab = React.memo(function EscanerTab({
   const [lastUndo, setLastUndo] = useState(null);
   const [flashPulse, setFlashPulse] = useState(false);
   const [debugMode, setDebugMode] = useState(false);
+  const [showHandMaskOverlay, setShowHandMaskOverlay] = useState(true);
   const [debugTelemetry, setDebugTelemetry] = useState(null);
 
   const debugModeRef = useRef(debugMode);
@@ -660,12 +661,10 @@ const EscanerTab = React.memo(function EscanerTab({
           </div>
         </div>
 
-        {/* Overlay SVG de contorno / perspectiva en modo depuración (solo DEV) */}
+        {/* Overlay SVG de contorno / perspectiva + máscara roja de mano (solo DEV) */}
         {IS_DEV && debugMode && cameraActive && debugTelemetry && (
           <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
-            <svg
-              viewBox="0 0 1 1"
-              preserveAspectRatio="none"
+            <div
               style={{
                 width: `${Math.round(
                   roiPixelSize * (LEARN_CAPTURE_ROI_RATIO / GUIDED_ROI_RATIO)
@@ -674,32 +673,45 @@ const EscanerTab = React.memo(function EscanerTab({
                   roiPixelSize * (LEARN_CAPTURE_ROI_RATIO / GUIDED_ROI_RATIO)
                 )}px`,
               }}
-              className="overflow-visible"
+              className="relative"
             >
-              {debugTelemetry.cropBoxInRoi && (
-                <rect
-                  x={debugTelemetry.cropBoxInRoi.x}
-                  y={debugTelemetry.cropBoxInRoi.y}
-                  width={debugTelemetry.cropBoxInRoi.width}
-                  height={debugTelemetry.cropBoxInRoi.height}
-                  fill="none"
-                  stroke="#38BDF8"
-                  strokeWidth="0.008"
-                  strokeDasharray="0.025 0.015"
+              {showHandMaskOverlay && debugTelemetry.handOverlayUrl && (
+                <img
+                  src={debugTelemetry.handOverlayUrl}
+                  alt=""
+                  className="absolute inset-0 w-full h-full object-fill rounded-2xl pointer-events-none"
                 />
               )}
-              {Array.isArray(debugTelemetry.quadInRoi) &&
-                debugTelemetry.quadInRoi.length === 4 && (
-                  <polygon
-                    points={debugTelemetry.quadInRoi
-                      .map((pt) => `${pt.x},${pt.y}`)
-                      .join(' ')}
-                    fill="rgba(16,185,129,0.12)"
-                    stroke="#10B981"
-                    strokeWidth="0.012"
+              <svg
+                viewBox="0 0 1 1"
+                preserveAspectRatio="none"
+                className="absolute inset-0 w-full h-full overflow-visible"
+              >
+                {debugTelemetry.cropBoxInRoi && (
+                  <rect
+                    x={debugTelemetry.cropBoxInRoi.x}
+                    y={debugTelemetry.cropBoxInRoi.y}
+                    width={debugTelemetry.cropBoxInRoi.width}
+                    height={debugTelemetry.cropBoxInRoi.height}
+                    fill="none"
+                    stroke="#38BDF8"
+                    strokeWidth="0.008"
+                    strokeDasharray="0.025 0.015"
                   />
                 )}
-            </svg>
+                {Array.isArray(debugTelemetry.quadInRoi) &&
+                  debugTelemetry.quadInRoi.length === 4 && (
+                    <polygon
+                      points={debugTelemetry.quadInRoi
+                        .map((pt) => `${pt.x},${pt.y}`)
+                        .join(' ')}
+                      fill="rgba(16,185,129,0.12)"
+                      stroke="#10B981"
+                      strokeWidth="0.012"
+                    />
+                  )}
+              </svg>
+            </div>
           </div>
         )}
 
@@ -837,11 +849,25 @@ const EscanerTab = React.memo(function EscanerTab({
                 {Math.round((debugTelemetry.orbSim || 0) * 100)}
               </strong>
             </span>
-            <span>
-              {debugTelemetry.method} • {debugTelemetry.latencyMs}ms • Y
-              {Math.round(debugTelemetry.avgLuminance || 0)}
+            <span className="truncate">
+              Mano:{' '}
+              <strong className="text-red-400">
+                {(Number(debugTelemetry.handAreaRatio || 0) * 100).toFixed(1)}%
+              </strong>{' '}
+              • {debugTelemetry.method} ({debugTelemetry.latencyMs}ms)
             </span>
           </div>
+          <button
+            type="button"
+            onClick={() => setShowHandMaskOverlay((v) => !v)}
+            className={`px-2 py-1.5 rounded-lg border text-[10px] font-semibold shrink-0 transition ${
+              showHandMaskOverlay
+                ? 'bg-red-500/20 border-red-400/45 text-red-300'
+                : 'bg-[#1A1A1E] border-white/[0.08] text-zinc-400'
+            }`}
+          >
+            Piel {showHandMaskOverlay ? 'ON' : 'OFF'}
+          </button>
         </div>
       )}
 

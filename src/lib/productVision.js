@@ -40,6 +40,7 @@ import {
   DEFAULT_MIN_SHARPNESS_SCORE,
   computeAverageLuminance,
   computeRoiSharpnessMetrics,
+  computeDynamicOcclusionWeights,
   hammingSimilarity128,
   preprocessFrameForVision,
   applySyntheticExposureVariant,
@@ -49,6 +50,7 @@ import {
 import {
   detectAndRectifyProductView,
   inspectLiveGeometryPreview,
+  suppressHandPixelsInCrop,
 } from '../utils/visionPerspective';
 
 export {
@@ -89,6 +91,8 @@ export const CROP_SIZE = VISION_INPUT_SIZE; // 224x224
 export const GUIDED_ROI_RATIO = 0.62;
 export const LEARN_CAPTURE_ROI_RATIO = 0.74;
 export const FALLBACK_ROI_RATIO = 0.68;
+export const TIGHT_OCCLUSION_ROI_RATIO = 0.50;
+export const HAND_GRIP_WARNING_BORDER_RATIO = 0.27;
 export const THUMB_QUALITY = 0.74;
 
 export const FOCUS_ROI_SIZE = 96;
@@ -571,11 +575,18 @@ function preprocessAndExtractLiveFeatures(
   { saliencyInfo = null, wasWarped = false, capturePreview = false } = {}
 ) {
   const imgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  let handInCropRatio = 0;
+  if (saliencyInfo && (saliencyInfo.handAreaRatio || 0) > 0.004) {
+    handInCropRatio = suppressHandPixelsInCrop(imgData, saliencyInfo, {
+      alpha: 1.0,
+    });
+  }
   if (saliencyInfo && !saliencyInfo.isLowSaliency && !wasWarped) {
     suppressResidualBackground(imgData, saliencyInfo);
   }
+  const hasNeutralPadding = wasWarped || handInCropRatio > 0;
   const prep = preprocessFrameForVision(imgData, {
-    ignoreNeutralBg: wasWarped,
+    ignoreNeutralBg: hasNeutralPadding,
     computeStructural: true,
     computeOrb: true,
   });
@@ -594,15 +605,16 @@ function preprocessAndExtractLiveFeatures(
     isLowLight: prep.isLowLight,
     thresholdDelta: prep.thresholdDelta,
     edgeEnergy: prep.edgeEnergy,
+    handInCropRatio,
     normalizedPreviewUrl,
   };
 }
 
 /**
  * Extrae para un lado capturado en `Aprender` / `Almacén`:
- * - Miniatura WebP limpia (ya rectificada en perspectiva y recortada, con color natural)
- * - Supresión suave de esquinas de fondo + CLAHE CIELAB + embedding principal MobileNetV3
- * - Descriptor cromático/estructural 64D + firma binaria ORB-128
+ * - Miniatura WebP limpia (ya rectificada en perspectiva y con bordes de mano atenuados)
+ * - Neutralización total de píxeles de mano + CLAHE CIELAB + embedding MobileNetV3
+ * - Descriptor cromático/estructural 64D + firma binaria ORB-128 libres de color piel
  * - 2 variantes sintéticas realistas ('dark' sombra diagonal y 'bright' contraluz suave)
  */
 function extractAugmentedReferenceBundle(
@@ -614,9 +626,16 @@ function extractAugmentedReferenceBundle(
   const sharp = measureCanvasSharpness(cropCanvasEl);
   const thumb = encodeThumbFromCanvas(cropCanvasEl);
   const rawCropImgData = cropCtxEl.getImageData(0, 0, CROP_SIZE, CROP_SIZE);
+  let handInCropRatio = 0;
+  if (saliencyInfo && (saliencyInfo.handAreaRatio || 0) > 0.004) {
+    handInCropRatio = suppressHandPixelsInCrop(rawCropImgData, saliencyInfo, {
+      alpha: 1.0,
+    });
+  }
   if (saliencyInfo && !saliencyInfo.isLowSaliency && !wasWarped) {
     suppressResidualBackground(rawCropImgData, saliencyInfo);
   }
+  const hasNeutralPadding = wasWarped || handInCropRatio > 0;
 
   const {
     canvas: varCanvas,
@@ -630,7 +649,7 @@ function extractAugmentedReferenceBundle(
   }
 
   const mainPrep = preprocessFrameForVision(rawCropImgData, {
-    ignoreNeutralBg: wasWarped,
+    ignoreNeutralBg: hasNeutralPadding,
     computeStructural: true,
     computeOrb: true,
   });
@@ -652,10 +671,10 @@ function extractAugmentedReferenceBundle(
           rawSnapshotImgData,
           variantImgData,
           variant,
-          { ignoreNeutralBg: wasWarped }
+          { ignoreNeutralBg: hasNeutralPadding }
         );
         preprocessFrameForVision(variantImgData, {
-          ignoreNeutralBg: wasWarped,
+          ignoreNeutralBg: hasNeutralPadding,
           computeStructural: false,
           computeOrb: false,
         });
@@ -725,6 +744,7 @@ async function buildReferenceSampleFromSource(
       outCtx: cCtx,
       roiRatio: isVideo ? LEARN_CAPTURE_ROI_RATIO : 0.94,
       fastLiveMode: false,
+      cleanThumbHandEdges: true,
     });
     if (!rectRes) return null;
     saliencyInfo = rectRes.saliencyInfo;
@@ -765,6 +785,7 @@ async function buildReferenceSampleFromSource(
           skew_deg: Math.round((rectRes?.skewDeg || 0) * 10) / 10,
           sharpness: Math.round((bundle.sharpnessScore || 0) * 10) / 10,
           avg_luma: Math.round(bundle.avgLuminance || 128),
+          hand_area: Math.round((rectRes?.handAreaRatio || 0) * 1000) / 1000,
           clahe_applied: true,
           quad: Array.isArray(rectRes?.quadNormalized)
             ? rectRes.quadNormalized.map((p) => ({
@@ -849,8 +870,10 @@ function scoreCompiledCatalog(
   liveStructuralF32,
   liveOrbSig,
   ocrTokens,
-  effectiveThreshold
+  effectiveThreshold,
+  { handOcclusionScore = 0 } = {}
 ) {
+  const dynWeights = computeDynamicOcclusionWeights(handOcclusionScore);
   const hasOcr = Array.isArray(ocrTokens) && ocrTokens.length > 0;
   let bestProduct = null;
   let bestScore = 0;
@@ -894,12 +917,13 @@ function scoreCompiledCatalog(
     let combinedVisual = maxVisualSim;
     if (maxStructSim > 0 && maxOrbSim > 0) {
       combinedVisual =
-        VISUAL_W_FULL * maxVisualSim +
-        STRUCT_W_FULL * maxStructSim +
-        ORB_W_FULL * maxOrbSim;
+        dynWeights.visualWeight * maxVisualSim +
+        dynWeights.structuralWeight * maxStructSim +
+        dynWeights.orbWeight * maxOrbSim;
     } else if (maxStructSim > 0) {
       combinedVisual =
-        VISUAL_W_LEGACY * maxVisualSim + STRUCT_W_LEGACY * maxStructSim;
+        dynWeights.visualLegacyWeight * maxVisualSim +
+        dynWeights.structuralLegacyWeight * maxStructSim;
     }
 
     // Consenso multi-vista (> 3 vectores equivalen a >= 2 lados reales coincidiendo)
@@ -1063,13 +1087,14 @@ export async function analyzeFrameForProduct(
     }
   }
 
-  // 2) Nivel 2 Pasada 1: Detección geométrica / rectificación + CLAHE CIELAB
+  // 2) Nivel 2 Pasada 1: Detección geométrica / rectificación + máscara de mano + CLAHE CIELAB
   const { canvas: cCanvas, ctx: cCtx } = getCropCanvasAndCtx();
   const rectRes = detectAndRectifyProductView(videoElement, {
     outCanvas: cCanvas,
     outCtx: cCtx,
     roiRatio: LEARN_CAPTURE_ROI_RATIO,
     fastLiveMode: true,
+    includeHandOverlay: debug,
   });
 
   if (!rectRes) {
@@ -1123,9 +1148,14 @@ export async function analyzeFrameForProduct(
             ),
             method: rectRes.method,
             quadInSource: rectRes.quadInSource,
+            quadInRoi: rectRes.quadNormalized,
+            cropBoxInRoi: rectRes.cropBox,
             boundingBox: rectRes.normalizedSourceBox,
             sharpnessScore: sharpInfo?.sharpnessScore ?? 0,
             avgLuminance: avgLuma,
+            handAreaRatio: rectRes.handAreaRatio || 0,
+            handBorderOverlapRatio: rectRes.handBorderOverlapRatio || 0,
+            handOverlayUrl: rectRes.handOverlayUrl || null,
             semanticSim: 0,
             structuralSim: 0,
             orbSim: 0,
@@ -1182,6 +1212,13 @@ export async function analyzeFrameForProduct(
     };
   }
 
+  const handOcclusionScore = Math.max(
+    (pass1Features.handInCropRatio || 0) * 1.4,
+    (rectRes.handBorderOverlapRatio || 0) * 0.75,
+    (rectRes.handAreaRatio || 0) * 0.85
+  );
+  const activeWeights = computeDynamicOcclusionWeights(handOcclusionScore);
+
   let effectiveThreshold = IDENTIFY_THRESHOLD + pass1Features.thresholdDelta;
   let winner = scoreCompiledCatalog(
     compiledIndex,
@@ -1189,7 +1226,8 @@ export async function analyzeFrameForProduct(
     pass1Features.structuralVector,
     pass1Features.orbSignature,
     ocrTokens,
-    effectiveThreshold
+    effectiveThreshold,
+    { handOcclusionScore }
   );
   let winningVectorF32 = pass1Features.vectorF32;
   let avgLuminance = pass1Features.avgLuminance;
@@ -1202,53 +1240,101 @@ export async function analyzeFrameForProduct(
   let winningPreviewUrl = pass1Features.normalizedPreviewUrl;
   let usedAutoCrop = rectRes.method !== 'guided_center';
 
-  // Pasada 2 rápida (marco central fijo 0.68) si baja saliencia o sin coincidencia
-  const shouldRunCentralFallback =
-    rectRes.isLowSaliency ||
-    (!winner.matchedProduct &&
-      (rectRes.wasWarped || rectRes.cropBox.width < 0.8));
-
-  if (shouldRunCentralFallback) {
-    const centralCrop = cropGuidedRoiToCanvas(videoElement, {
-      roiRatio: FALLBACK_ROI_RATIO,
+  // Pasada 2a (Oclusión por mano): recorte central más cerrado (0.50) alejado de los dedos laterales
+  if (activeWeights.isHandOccluded && winner.bestScore < 0.84) {
+    const tightCrop = cropGuidedRoiToCanvas(videoElement, {
+      roiRatio: TIGHT_OCCLUSION_ROI_RATIO,
       targetPair: getFallbackCropCanvasAndCtx(),
     });
-    if (centralCrop) {
+    if (tightCrop) {
       try {
-        const pass2Features = preprocessAndExtractLiveFeatures(
+        const tightFeatures = preprocessAndExtractLiveFeatures(
           embedder,
-          centralCrop.cropCanvas,
-          centralCrop.cropCtx,
+          tightCrop.cropCanvas,
+          tightCrop.cropCtx,
           { capturePreview: debug }
         );
-        if (pass2Features?.vectorF32) {
-          const thr2 = IDENTIFY_THRESHOLD + pass2Features.thresholdDelta;
-          const res2 = scoreCompiledCatalog(
+        if (tightFeatures?.vectorF32) {
+          const thrTight = IDENTIFY_THRESHOLD + tightFeatures.thresholdDelta;
+          const resTight = scoreCompiledCatalog(
             compiledIndex,
-            pass2Features.vectorF32,
-            pass2Features.structuralVector,
-            pass2Features.orbSignature,
+            tightFeatures.vectorF32,
+            tightFeatures.structuralVector,
+            tightFeatures.orbSignature,
             ocrTokens,
-            thr2
+            thrTight,
+            { handOcclusionScore }
           );
-          if (res2.bestScore > winner.bestScore) {
-            winner = res2;
-            winningVectorF32 = pass2Features.vectorF32;
-            effectiveThreshold = thr2;
-            avgLuminance = pass2Features.avgLuminance;
-            isLowLight = pass2Features.isLowLight;
-            winningBox = centralCrop.normalizedBox;
+          if (resTight.bestScore > winner.bestScore) {
+            winner = resTight;
+            winningVectorF32 = tightFeatures.vectorF32;
+            effectiveThreshold = thrTight;
+            avgLuminance = tightFeatures.avgLuminance;
+            isLowLight = tightFeatures.isLowLight;
+            winningBox = tightCrop.normalizedBox;
             winningQuad = null;
             winningQuadInRoi = null;
             winningCropBoxInRoi = null;
-            winningMethod = 'central_fallback';
+            winningMethod = 'tight_center_hand';
             winningPreviewUrl =
-              pass2Features.normalizedPreviewUrl || winningPreviewUrl;
-            usedAutoCrop = false;
+              tightFeatures.normalizedPreviewUrl || winningPreviewUrl;
+            usedAutoCrop = true;
           }
         }
       } catch {
-        // Conservar resultado de Pasada 1 si falla Pasada 2
+        // Conservar Pasada 1 si falla recorte cerrado
+      }
+    }
+  } else {
+    // Pasada 2b rápida (marco central fijo 0.68) si baja saliencia o sin coincidencia
+    const shouldRunCentralFallback =
+      rectRes.isLowSaliency ||
+      (!winner.matchedProduct &&
+        (rectRes.wasWarped || rectRes.cropBox.width < 0.8));
+
+    if (shouldRunCentralFallback) {
+      const centralCrop = cropGuidedRoiToCanvas(videoElement, {
+        roiRatio: FALLBACK_ROI_RATIO,
+        targetPair: getFallbackCropCanvasAndCtx(),
+      });
+      if (centralCrop) {
+        try {
+          const pass2Features = preprocessAndExtractLiveFeatures(
+            embedder,
+            centralCrop.cropCanvas,
+            centralCrop.cropCtx,
+            { capturePreview: debug }
+          );
+          if (pass2Features?.vectorF32) {
+            const thr2 = IDENTIFY_THRESHOLD + pass2Features.thresholdDelta;
+            const res2 = scoreCompiledCatalog(
+              compiledIndex,
+              pass2Features.vectorF32,
+              pass2Features.structuralVector,
+              pass2Features.orbSignature,
+              ocrTokens,
+              thr2,
+              { handOcclusionScore }
+            );
+            if (res2.bestScore > winner.bestScore) {
+              winner = res2;
+              winningVectorF32 = pass2Features.vectorF32;
+              effectiveThreshold = thr2;
+              avgLuminance = pass2Features.avgLuminance;
+              isLowLight = pass2Features.isLowLight;
+              winningBox = centralCrop.normalizedBox;
+              winningQuad = null;
+              winningQuadInRoi = null;
+              winningCropBoxInRoi = null;
+              winningMethod = 'central_fallback';
+              winningPreviewUrl =
+                pass2Features.normalizedPreviewUrl || winningPreviewUrl;
+              usedAutoCrop = false;
+            }
+          }
+        } catch {
+          // Conservar resultado de Pasada 1 si falla Pasada 2
+        }
       }
     }
   }
@@ -1290,6 +1376,11 @@ export async function analyzeFrameForProduct(
           boundingBox: winningBox,
           sharpnessScore: sharpInfo?.sharpnessScore ?? 0,
           avgLuminance,
+          handAreaRatio: rectRes.handAreaRatio || 0,
+          handBorderOverlapRatio: rectRes.handBorderOverlapRatio || 0,
+          handOcclusionScore,
+          handOverlayUrl: rectRes.handOverlayUrl || null,
+          visualWeight: activeWeights.visualWeight,
           semanticSim: winner.bestVisualSim,
           structuralSim: winner.bestStructSim,
           orbSim: winner.bestOrbSim,
@@ -1352,9 +1443,14 @@ export async function evaluateCaptureCandidate(
     prevGrayRef
   );
 
-  const geometryPreview = inspectGeometry
-    ? inspectLiveGeometryPreview(videoElement, { roiRatio: LEARN_CAPTURE_ROI_RATIO })
-    : null;
+  const geometryPreview = inspectLiveGeometryPreview(videoElement, {
+    roiRatio: LEARN_CAPTURE_ROI_RATIO,
+    includeHandOverlay: inspectGeometry,
+  });
+  const handBorderRatio = geometryPreview?.handBorderOverlapRatio || 0;
+  const handAreaRatio = geometryPreview?.handAreaRatio || 0;
+  const handGripWarning =
+    handBorderRatio >= HAND_GRIP_WARNING_BORDER_RATIO || handAreaRatio >= 0.26;
 
   const embedder = await getImageEmbedder();
   if (!embedder) {
@@ -1363,6 +1459,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1375,6 +1474,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1387,6 +1489,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1399,6 +1504,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       vector: null,
       sample: null,
       avgLuminance,
@@ -1432,6 +1540,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1444,6 +1555,9 @@ export async function evaluateCaptureCandidate(
       boundingBox: cropped.normalizedBox,
       focusMetrics,
       geometryPreview,
+      handGripWarning,
+      handBorderRatio,
+      handAreaRatio,
       sample: null,
       avgLuminance,
       isLowLight,
@@ -1468,6 +1582,9 @@ export async function evaluateCaptureCandidate(
         boundingBox: cropped.normalizedBox,
         focusMetrics,
         geometryPreview,
+        handGripWarning,
+        handBorderRatio,
+        handAreaRatio,
         vector: l2Normalize(vectorF32),
         sample: null,
         avgLuminance,
@@ -1481,6 +1598,9 @@ export async function evaluateCaptureCandidate(
     boundingBox: cropped.normalizedBox,
     focusMetrics,
     geometryPreview,
+    handGripWarning,
+    handBorderRatio,
+    handAreaRatio,
     vector: bundle?.embedding || l2Normalize(vectorF32),
     avgLuminance,
     isLowLight,

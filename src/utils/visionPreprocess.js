@@ -699,6 +699,48 @@ export function hammingSimilarity128(sigA, sigB) {
 }
 
 /**
+ * Clasificador ligero YCbCr de tono piel para exclusión rápida en bordes y oclusión.
+ */
+export function isLikelyYCbCrSkinPixel(r, g, b) {
+  const y = 0.299 * r + 0.587 * g + 0.114 * b;
+  if (y < 20 || y > 246 || r < g - 2 || r - b < 10) return false;
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  return cb >= 76 && cb <= 128 && cr >= 133 && cr <= 175;
+}
+
+/**
+ * Ajusta dinámicamente los pesos de fusión visual cuando una mano humana ocluye parcialmente
+ * bordes/esquinas del producto: reduce peso de ORB-128 y 64D global y prioriza MobileNetV3.
+ */
+export function computeDynamicOcclusionWeights(handOcclusionScore = 0) {
+  const score = Number.isFinite(handOcclusionScore)
+    ? clamp(handOcclusionScore, 0, 1)
+    : 0;
+  if (score < 0.05) {
+    return {
+      visualWeight: 0.78,
+      structuralWeight: 0.14,
+      orbWeight: 0.08,
+      visualLegacyWeight: 0.84,
+      structuralLegacyWeight: 0.16,
+      occlusionFactor: 0,
+      isHandOccluded: false,
+    };
+  }
+  const t = clamp((score - 0.05) / 0.25, 0, 1);
+  return {
+    visualWeight: Math.round((0.78 + 0.15 * t) * 1000) / 1000,
+    structuralWeight: Math.round((0.14 - 0.09 * t) * 1000) / 1000,
+    orbWeight: Math.round((0.08 - 0.06 * t) * 1000) / 1000,
+    visualLegacyWeight: Math.round((0.84 + 0.11 * t) * 1000) / 1000,
+    structuralLegacyWeight: Math.round((0.16 - 0.11 * t) * 1000) / 1000,
+    occlusionFactor: t,
+    isHandOccluded: true,
+  };
+}
+
+/**
  * Extrae el descriptor estructural + cromático 64D (invariante a luz) desde un `ImageData`.
  */
 export function extractStructuralChromaDescriptor(
@@ -1079,6 +1121,11 @@ export function computeSaliencyAutoCrop(
   let bgBSum = 0;
   let bgLumaSum = 0;
   let bgCount = 0;
+  let fallbackRSum = 0;
+  let fallbackGSum = 0;
+  let fallbackBSum = 0;
+  let fallbackLumaSum = 0;
+  let fallbackCount = 0;
 
   for (let y = 0; y < height; y += 1) {
     const isRowBorder = y < borderY || y >= height - borderY;
@@ -1093,20 +1140,28 @@ export function computeSaliencyAutoCrop(
       saliencyLumaBuf[idx] = luma;
 
       if (isRowBorder || x < borderX || x >= width - borderX) {
-        bgRSum += r;
-        bgGSum += g;
-        bgBSum += b;
-        bgLumaSum += luma;
-        bgCount += 1;
+        fallbackRSum += r;
+        fallbackGSum += g;
+        fallbackBSum += b;
+        fallbackLumaSum += luma;
+        fallbackCount += 1;
+        if (!isLikelyYCbCrSkinPixel(r, g, b)) {
+          bgRSum += r;
+          bgGSum += g;
+          bgBSum += b;
+          bgLumaSum += luma;
+          bgCount += 1;
+        }
       }
     }
   }
 
-  const invBg = 1 / Math.max(1, bgCount);
-  const bgR = bgRSum * invBg;
-  const bgG = bgGSum * invBg;
-  const bgB = bgBSum * invBg;
-  const bgLuma = bgLumaSum * invBg;
+  const useNonSkinBg = bgCount >= Math.max(8, fallbackCount * 0.22);
+  const invBg = 1 / Math.max(1, useNonSkinBg ? bgCount : fallbackCount);
+  const bgR = (useNonSkinBg ? bgRSum : fallbackRSum) * invBg;
+  const bgG = (useNonSkinBg ? bgGSum : fallbackGSum) * invBg;
+  const bgB = (useNonSkinBg ? bgBSum : fallbackBSum) * invBg;
+  const bgLuma = (useNonSkinBg ? bgLumaSum : fallbackLumaSum) * invBg;
 
   const invW = 1 / width;
   const invH = 1 / height;

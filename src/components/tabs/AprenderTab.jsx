@@ -96,9 +96,11 @@ const AprenderTab = React.memo(function AprenderTab({
   const [countdownSec, setCountdownSec] = useState(null);
   const [stableProgress, setStableProgress] = useState(0);
   const [isLowLight, setIsLowLight] = useState(false);
+  const [handGripWarning, setHandGripWarning] = useState(false);
   const [roiPixelSize, setRoiPixelSize] = useState(172);
   const [capturingManual, setCapturingManual] = useState(false);
   const [debugMode, setDebugMode] = useState(false);
+  const [showHandMaskOverlay, setShowHandMaskOverlay] = useState(true);
   const [debugTelemetry, setDebugTelemetry] = useState(null);
 
   // Paso 3: Guardado / Listo
@@ -134,6 +136,7 @@ const AprenderTab = React.memo(function AprenderTab({
     prevGrayRef.current = null;
     setCountdownSec(null);
     setStableProgress(0);
+    setHandGripWarning(false);
     if (nextStatus) {
       setCaptureStatus(nextStatus);
     }
@@ -483,6 +486,7 @@ const AprenderTab = React.memo(function AprenderTab({
           if (!active || !checkRes) return;
 
           setIsLowLight(Boolean(checkRes.isLowLight));
+          setHandGripWarning(Boolean(checkRes.handGripWarning));
           if (isDebug) {
             setDebugTelemetry((prev) => ({
               ...(prev || {}),
@@ -491,6 +495,8 @@ const AprenderTab = React.memo(function AprenderTab({
               tenengradScore: checkRes.focusMetrics?.tenengradScore ?? 0,
               motionDiff: checkRes.focusMetrics?.motionDiff ?? 0,
               avgLuminance: checkRes.avgLuminance ?? 128,
+              handAreaRatio: checkRes.handAreaRatio ?? 0,
+              handBorderRatio: checkRes.handBorderRatio ?? 0,
               geometryPreview: checkRes.geometryPreview || null,
             }));
           }
@@ -564,6 +570,7 @@ const AprenderTab = React.memo(function AprenderTab({
         if (!active || !res) return;
 
         setIsLowLight(Boolean(res.isLowLight));
+        setHandGripWarning(Boolean(res.handGripWarning));
         if (isDebug) {
           setDebugTelemetry((prev) => ({
             ...(prev || {}),
@@ -572,6 +579,8 @@ const AprenderTab = React.memo(function AprenderTab({
             tenengradScore: res.focusMetrics?.tenengradScore ?? 0,
             motionDiff: res.focusMetrics?.motionDiff ?? 0,
             avgLuminance: res.avgLuminance ?? 128,
+            handAreaRatio: res.handAreaRatio ?? 0,
+            handBorderRatio: res.handBorderRatio ?? 0,
             geometryPreview: res.geometryPreview || null,
           }));
         }
@@ -1013,47 +1022,72 @@ const AprenderTab = React.memo(function AprenderTab({
               </div>
             </div>
 
-            {/* Overlay SVG de depuración visual solo en desarrollo */}
+            {/* Overlay SVG + máscara roja de mano descartada (solo en desarrollo) */}
             {IS_DEV &&
               debugMode &&
               captureCamActive &&
               debugTelemetry?.geometryPreview && (
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-10">
-                  <svg
-                    viewBox="0 0 1 1"
-                    preserveAspectRatio="none"
+                  <div
                     style={{
                       width: `${debugRoiPixelSize}px`,
                       height: `${debugRoiPixelSize}px`,
                     }}
-                    className="overflow-visible"
+                    className="relative"
                   >
-                    {debugTelemetry.geometryPreview.cropBoxInRoi && (
-                      <rect
-                        x={debugTelemetry.geometryPreview.cropBoxInRoi.x}
-                        y={debugTelemetry.geometryPreview.cropBoxInRoi.y}
-                        width={debugTelemetry.geometryPreview.cropBoxInRoi.width}
-                        height={
-                          debugTelemetry.geometryPreview.cropBoxInRoi.height
-                        }
-                        fill="none"
-                        stroke="#38BDF8"
-                        strokeWidth="0.008"
-                        strokeDasharray="0.025 0.015"
-                      />
-                    )}
-                    {Array.isArray(debugTelemetry.geometryPreview.quadInRoi) &&
-                      debugTelemetry.geometryPreview.quadInRoi.length === 4 && (
-                        <polygon
-                          points={debugTelemetry.geometryPreview.quadInRoi
-                            .map((pt) => `${pt.x},${pt.y}`)
-                            .join(' ')}
-                          fill="rgba(16,185,129,0.12)"
-                          stroke="#10B981"
-                          strokeWidth="0.012"
+                    {showHandMaskOverlay &&
+                      debugTelemetry.geometryPreview.handOverlayUrl && (
+                        <img
+                          src={debugTelemetry.geometryPreview.handOverlayUrl}
+                          alt=""
+                          className="absolute inset-0 w-full h-full object-fill rounded-2xl pointer-events-none"
                         />
                       )}
-                  </svg>
+                    <svg
+                      viewBox="0 0 1 1"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full overflow-visible"
+                    >
+                      {debugTelemetry.geometryPreview.cropBoxInRoi && (
+                        <rect
+                          x={debugTelemetry.geometryPreview.cropBoxInRoi.x}
+                          y={debugTelemetry.geometryPreview.cropBoxInRoi.y}
+                          width={
+                            debugTelemetry.geometryPreview.cropBoxInRoi.width
+                          }
+                          height={
+                            debugTelemetry.geometryPreview.cropBoxInRoi.height
+                          }
+                          fill="none"
+                          stroke="#38BDF8"
+                          strokeWidth="0.008"
+                          strokeDasharray="0.025 0.015"
+                        />
+                      )}
+                      {Array.isArray(debugTelemetry.geometryPreview.quadInRoi) &&
+                        debugTelemetry.geometryPreview.quadInRoi.length === 4 && (
+                          <polygon
+                            points={debugTelemetry.geometryPreview.quadInRoi
+                              .map((pt) => `${pt.x},${pt.y}`)
+                              .join(' ')}
+                            fill="rgba(16,185,129,0.12)"
+                            stroke="#10B981"
+                            strokeWidth="0.012"
+                          />
+                        )}
+                    </svg>
+                  </div>
+                </div>
+              )}
+
+            {/* Aviso discreto y no bloqueante si los dedos cubren >27% del borde del recorte */}
+            {captureCamActive &&
+              handGripWarning &&
+              captureStatus !== 'completed' && (
+                <div className="absolute bottom-3.5 inset-x-3 flex justify-center pointer-events-none z-10">
+                  <span className="px-3 py-1 rounded-full bg-amber-950/95 border border-amber-400/40 text-amber-200 text-[11px] font-medium shadow-md">
+                    Sujeta por los bordes o apoya el producto
+                  </span>
                 </div>
               )}
 
@@ -1150,8 +1184,13 @@ const AprenderTab = React.memo(function AprenderTab({
                   </strong>
                 </span>
                 <span>
-                  Luz Y:{' '}
-                  <strong>{Math.round(debugTelemetry.avgLuminance || 0)}</strong>
+                  Mano:{' '}
+                  <strong className="text-red-400">
+                    {(Number(debugTelemetry.handAreaRatio || 0) * 100).toFixed(1)}%
+                  </strong>{' '}
+                  <span className="text-zinc-500">
+                    (B:{Math.round(Number(debugTelemetry.handBorderRatio || 0) * 100)}%)
+                  </span>
                 </span>
                 <span className="truncate">
                   Geo:{' '}
@@ -1162,6 +1201,17 @@ const AprenderTab = React.memo(function AprenderTab({
                   </strong>
                 </span>
               </div>
+              <button
+                type="button"
+                onClick={() => setShowHandMaskOverlay((v) => !v)}
+                className={`px-2 py-1.5 rounded-lg border text-[10px] font-semibold shrink-0 transition ${
+                  showHandMaskOverlay
+                    ? 'bg-red-500/20 border-red-400/45 text-red-300'
+                    : 'bg-[#1A1A1E] border-white/[0.08] text-zinc-400'
+                }`}
+              >
+                Piel {showHandMaskOverlay ? 'ON' : 'OFF'}
+              </button>
             </div>
           )}
 

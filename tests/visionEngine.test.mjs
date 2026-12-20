@@ -6,6 +6,7 @@ import {
   DEFAULT_MIN_SHARPNESS_SCORE,
   computeAverageLuminance,
   computeRoiSharpnessMetrics,
+  computeDynamicOcclusionWeights,
   hammingSimilarity128,
   preprocessFrameForVision,
 } from '../src/utils/visionPreprocess.js';
@@ -13,6 +14,7 @@ import {
   detectProductGeometry,
   orderQuadCorners,
   solveHomography,
+  suppressHandPixelsInCrop,
   warpPerspectiveImageData,
 } from '../src/utils/visionPerspective.js';
 import {
@@ -406,4 +408,146 @@ test('Benchmark de latencia: < 18 ms promedio por frame en JS puro', () => {
   const avgMs = (performance.now() - t0) / runs;
   assert.ok(avgMs < 25, `Pipeline por frame demasiado lento: ${avgMs.toFixed(2)} ms`);
   console.log(`[Benchmark] Pipeline completo (Contorno + Warp + CLAHE + 64D + ORB-128): ${avgMs.toFixed(2)} ms/frame`);
+});
+
+test('Producto rectangular sostenido por mano humana (abajo y dedos laterales) descarta la mano y conserva quad_warp / oriented_bbox', () => {
+  const W = 144;
+  const H = 144;
+  const img = createBlankImageData(W, H, 212, 210, 206);
+
+  // 1) Mano / muñeca entrando desde abajo + dedos sujetando lateral izquierdo
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      const isWristBottom = y >= 94 && x >= 48 && x <= 94;
+      const isLeftFinger =
+        (x <= 35 && y >= 72 && y <= 116) ||
+        (x <= 26 && y >= 62 && y < 72);
+      if (isWristBottom || isLeftFinger) {
+        const p = (y * W + x) * 4;
+        // Tono piel realista con ligera variación suave (Cb ~ 105, Cr ~ 151)
+        const shade = ((x + y) % 5) - 2;
+        img.data[p] = 212 + shade;
+        img.data[p + 1] = 158 + shade;
+        img.data[p + 2] = 126 + shade;
+      }
+    }
+  }
+
+  // 2) Caja rectangular inclinada azul/blanca encima de la palma (con ligero traslape de yema lateral)
+  const productQuad = [
+    { x: 34, y: 22 },
+    { x: 108, y: 28 },
+    { x: 112, y: 96 },
+    { x: 30, y: 90 },
+  ];
+
+  for (let y = 0; y < H; y += 1) {
+    for (let x = 0; x < W; x += 1) {
+      if (!pointInPolygon(x, y, productQuad)) continue;
+      // Simular yema del pulgar tapando ligeramente el borde inferior izquierdo de la caja
+      const isThumbTipOverBox =
+        (x - 32) * (x - 32) + (y - 78) * (y - 78) <= 36;
+      const p = (y * W + x) * 4;
+      if (isThumbTipOverBox) {
+        img.data[p] = 210;
+        img.data[p + 1] = 156;
+        img.data[p + 2] = 124;
+      } else {
+        const isText = y >= 44 && y <= 72 && x >= 46 && x <= 96 && y % 6 < 3;
+        img.data[p] = isText ? 245 : 24;
+        img.data[p + 1] = isText ? 245 : 86;
+        img.data[p + 2] = isText ? 248 : 196;
+      }
+    }
+  }
+
+  const geom = detectProductGeometry(img);
+
+  assert.ok(
+    geom.handAreaRatio > 0.08,
+    `Debió detectar área significativa de mano conectada al borde, obtuvo ${geom.handAreaRatio}`
+  );
+  assert.ok(
+    geom.method === 'quad_warp' || geom.method === 'oriented_bbox',
+    `Debió conservar quad_warp u oriented_bbox sin deformarse hacia la muñeca, obtuvo ${geom.method}`
+  );
+  assert.ok(Array.isArray(geom.quadNormalized) && geom.quadNormalized.length === 4);
+
+  // Verificar que el borde inferior del polígono NO se estire hasta la muñeca en el borde inferior (y=1.0)
+  const maxQuadY = Math.max(...geom.quadNormalized.map((pt) => pt.y));
+  assert.ok(
+    maxQuadY <= 0.76,
+    `El polígono se estiró hacia la muñeca (maxQuadY = ${maxQuadY.toFixed(3)}, esperado <= 0.76)`
+  );
+
+  // Verificar neutralización de piel en recorte y pesos dinámicos de oclusión
+  const dst = createBlankImageData(VISION_INPUT_SIZE, VISION_INPUT_SIZE, 0, 0, 0);
+  const warpedMask = new Uint8Array(VISION_INPUT_SIZE * VISION_INPUT_SIZE);
+  const ok = warpPerspectiveImageData(img, dst, geom.quadNormalized, {
+    handMask: geom.handMask,
+    maskWidth: geom.gridWidth,
+    maskHeight: geom.gridHeight,
+    outWarpedHandMask: warpedMask,
+  });
+  assert.equal(ok, true);
+
+  const handInCrop = suppressHandPixelsInCrop(
+    dst,
+    { warpedHandMask: warpedMask },
+    { alpha: 1.0 }
+  );
+  assert.ok(handInCrop >= 0 && handInCrop < 0.25);
+
+  const cleanW = computeDynamicOcclusionWeights(0.01);
+  const occW = computeDynamicOcclusionWeights(0.24);
+  assert.equal(cleanW.isHandOccluded, false);
+  assert.equal(occW.isHandOccluded, true);
+  assert.ok(
+    occW.visualWeight > cleanW.visualWeight &&
+      occW.orbWeight < cleanW.orbWeight &&
+      occW.structuralWeight < cleanW.structuralWeight,
+    'Con oclusión de mano debe subir el peso de MobileNetV3 y bajar ORB-128 / 64D'
+  );
+});
+
+test('Anti-falso positivo: etiqueta color durazno / naranja / piel SIN conexión al borde NO se borra ni recorta', () => {
+  const W = 144;
+  const H = 144;
+  const img = createBlankImageData(W, H, 215, 213, 209);
+
+  // Empaque centrado color piel/durazno/naranja suave sin tocar ningún borde exterior
+  for (let y = 24; y <= 118; y += 1) {
+    for (let x = 28; x <= 116; x += 1) {
+      const p = (y * W + x) * 4;
+      if (y < 72) {
+        // Tono durazno idéntico a piel humana (Cb ~ 106, Cr ~ 151)
+        img.data[p] = 214;
+        img.data[p + 1] = 160;
+        img.data[p + 2] = 128;
+      } else {
+        // Naranja cálido cosmético + líneas impresas
+        const isLine = y % 8 === 0 && x > 38 && x < 106;
+        img.data[p] = isLine ? 45 : 232;
+        img.data[p + 1] = isLine ? 32 : 146;
+        img.data[p + 2] = isLine ? 28 : 96;
+      }
+    }
+  }
+
+  const geom = detectProductGeometry(img);
+
+  assert.equal(
+    geom.handAreaRatio,
+    0,
+    `No debe descartar ningún píxel de etiqueta interior color piel (handAreaRatio=${geom.handAreaRatio})`
+  );
+  assert.equal(
+    geom.method,
+    'quad_warp',
+    `El empaque color durazno debe mantener quad_warp completo, obtuvo ${geom.method}`
+  );
+  assert.ok(
+    geom.rawObjectBox.width >= 0.58 && geom.rawObjectBox.height >= 0.62,
+    `La etiqueta color piel fue recortada indebidamente: ${JSON.stringify(geom.rawObjectBox)}`
+  );
 });

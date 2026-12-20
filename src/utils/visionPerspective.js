@@ -44,8 +44,12 @@ let bufCapacity = PERSP_WORK_SIZE * PERSP_WORK_SIZE;
 let labLBuf = new Float32Array(bufCapacity);
 let labABuf = new Float32Array(bufCapacity);
 let labBBuf = new Float32Array(bufCapacity);
+let localGradBuf = new Float32Array(bufCapacity);
+let localTexBuf = new Float32Array(bufCapacity);
 let fgRawBuf = new Float32Array(bufCapacity);
 let fgSmoothBuf = new Float32Array(bufCapacity);
+let skinCandBuf = new Uint8Array(bufCapacity);
+let handMaskBuf = new Uint8Array(bufCapacity);
 let maskBuf = new Uint8Array(bufCapacity);
 let morphTmpBuf = new Uint8Array(bufCapacity);
 let holeVisitedBuf = new Uint8Array(bufCapacity);
@@ -60,8 +64,12 @@ function ensureWorkBuffers(total) {
   labLBuf = new Float32Array(total);
   labABuf = new Float32Array(total);
   labBBuf = new Float32Array(total);
+  localGradBuf = new Float32Array(total);
+  localTexBuf = new Float32Array(total);
   fgRawBuf = new Float32Array(total);
   fgSmoothBuf = new Float32Array(total);
+  skinCandBuf = new Uint8Array(total);
+  handMaskBuf = new Uint8Array(total);
   maskBuf = new Uint8Array(total);
   morphTmpBuf = new Uint8Array(total);
   holeVisitedBuf = new Uint8Array(total);
@@ -155,17 +163,281 @@ function clampByte(v) {
 }
 
 // -----------------------------------------------------------------------------
-// 1. Modelado de fondo 4-bordes CIELAB + Morfología + Componente Dominante
+// 1. Detección de Mano Humana (YCbCr + CIELAB conectada a bordes + baja textura)
+//    y Modelado de Fondo 4-Bordes CIELAB
 // -----------------------------------------------------------------------------
+
+/**
+ * Clasifica candidatos de piel combinando crominancia YCbCr (Cb ∈ [75,129], Cr ∈ [132,176])
+ * y validación perceptual CIELAB (hemoglobina a* >= 5.2, croma moderado <= 52, no amarillo puro),
+ * propagando únicamente regiones conectadas a los 4 bordes exteriores con baja textura impresa.
+ * Así protege al 100% etiquetas naranjas/durazno/color piel dentro del producto.
+ */
+function computeBorderConnectedHandMask(rgbaData, width, height) {
+  const total = width * height;
+  skinCandBuf.fill(0, 0, total);
+  handMaskBuf.fill(0, 0, total);
+
+  let borderSkinPixels = 0;
+  let borderTotalPixels = 0;
+  const seedMargin = 2;
+
+  // Paso A: Candidatos cromáticos YCbCr + CIELAB y gradiente local L*
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    const isOuterRing =
+      y <= seedMargin || y >= height - 1 - seedMargin;
+
+    for (let x = 0; x < width; x += 1) {
+      const idx = rowOff + x;
+      const p = idx * 4;
+      const r = rgbaData[p];
+      const g = rgbaData[p + 1];
+      const b = rgbaData[p + 2];
+
+      const gx = x > 0 ? Math.abs(labLBuf[idx] - labLBuf[idx - 1]) : 0;
+      const gy = y > 0 ? Math.abs(labLBuf[idx] - labLBuf[idx - width]) : 0;
+      localGradBuf[idx] = gx + gy;
+
+      const yLuma = 0.299 * r + 0.587 * g + 0.114 * b;
+      const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+      const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+
+      const labA = labABuf[idx];
+      const labB = labBBuf[idx];
+      const chroma = Math.hypot(labA, labB);
+
+      // Rango clásico YCbCr ampliado para iluminación cálida/fría + filtro anti-cartón/neón en LAB
+      const isYCbCrSkin =
+        yLuma >= 20 &&
+        yLuma <= 246 &&
+        cb >= 75 &&
+        cb <= 129 &&
+        cr >= 132 &&
+        cr <= 176 &&
+        r >= g - 2 &&
+        r - b >= 10;
+
+      const isLabSkin =
+        labA >= 5.2 &&
+        labA <= 37 &&
+        labB >= 3.5 &&
+        labB <= 47 &&
+        chroma <= 52 &&
+        labB <= labA * 2.95 + 4;
+
+      if (isYCbCrSkin && isLabSkin) {
+        const isCoreSkin = cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173;
+        skinCandBuf[idx] = isCoreSkin ? 2 : 1;
+      }
+
+      if (isOuterRing || x <= seedMargin || x >= width - 1 - seedMargin) {
+        borderTotalPixels += 1;
+        if (skinCandBuf[idx] > 0) {
+          borderSkinPixels += 1;
+        }
+      }
+    }
+  }
+
+  // Si >78% de TODO el perímetro completo de los 4 lados es uniforme color salmón/madera, es mesa/pared y no una mano
+  if (
+    borderSkinPixels === 0 ||
+    borderSkinPixels > borderTotalPixels * 0.78
+  ) {
+    // Aun así calcular textura 3x3 para el anclaje de gradientes
+    for (let y = 1; y < height - 1; y += 1) {
+      const r0 = (y - 1) * width;
+      const r1 = y * width;
+      const r2 = (y + 1) * width;
+      for (let x = 1; x < width - 1; x += 1) {
+        const idx = r1 + x;
+        localTexBuf[idx] =
+          (localGradBuf[r0 + x] +
+            localGradBuf[r2 + x] +
+            localGradBuf[r1 + x - 1] +
+            localGradBuf[r1 + x + 1] +
+            localGradBuf[idx] * 2) /
+          6;
+      }
+    }
+    return { handCount: 0, handAreaRatio: 0 };
+  }
+
+  // Paso B: Densidad local de bordes/texto 3x3 (la piel es lisa; las etiquetas impresas tienen alta textura)
+  localTexBuf.fill(0, 0, total);
+  for (let y = 1; y < height - 1; y += 1) {
+    const r0 = (y - 1) * width;
+    const r1 = y * width;
+    const r2 = (y + 1) * width;
+    for (let x = 1; x < width - 1; x += 1) {
+      const idx = r1 + x;
+      localTexBuf[idx] =
+        (localGradBuf[r0 + x - 1] +
+          localGradBuf[r0 + x] +
+          localGradBuf[r0 + x + 1] +
+          localGradBuf[r1 + x - 1] +
+          localGradBuf[idx] * 2 +
+          localGradBuf[r1 + x + 1] +
+          localGradBuf[r2 + x - 1] +
+          localGradBuf[r2 + x] +
+          localGradBuf[r2 + x + 1]) *
+        0.1;
+    }
+  }
+
+  // Paso C: Flood-fill (BFS 8-conexo) sembrado ÚNICAMENTE desde píxeles de piel en los 4 bordes exteriores
+  let head = 0;
+  let tail = 0;
+
+  for (let y = 0; y < height; y += 1) {
+    const rowOff = y * width;
+    const isOuterY = y <= seedMargin || y >= height - 1 - seedMargin;
+    for (let x = 0; x < width; x += 1) {
+      if (!isOuterY && x > seedMargin && x < width - 1 - seedMargin) {
+        continue;
+      }
+      const idx = rowOff + x;
+      if (skinCandBuf[idx] > 0 && localTexBuf[idx] <= 18.0) {
+        handMaskBuf[idx] = 1;
+        bfsQueue[tail++] = idx;
+      }
+    }
+  }
+
+  const invW = 1 / width;
+  const invH = 1 / height;
+
+  while (head < tail) {
+    const u = bfsQueue[head++];
+    const uy = (u / width) | 0;
+    const ux = u - uy * width;
+    const uL = labLBuf[u];
+    const uA = labABuf[u];
+    const uB = labBBuf[u];
+
+    const yMin = uy > 0 ? uy - 1 : 0;
+    const yMax = uy + 1 < height ? uy + 1 : height - 1;
+    const xMin = ux > 0 ? ux - 1 : 0;
+    const xMax = ux + 1 < width ? ux + 1 : width - 1;
+
+    for (let ny = yMin; ny <= yMax; ny += 1) {
+      const nRow = ny * width;
+      for (let nx = xMin; nx <= xMax; nx += 1) {
+        const v = nRow + nx;
+        if (handMaskBuf[v] === 1 || skinCandBuf[v] === 0) continue;
+
+        // En el núcleo central (50% interior), exigir textura muy lisa y continuidad cromática estricta
+        // para no invadir jamás una etiqueta color durazno tocada por un dedo
+        const inCore =
+          Math.abs((nx + 0.5) * invW - 0.5) < 0.25 &&
+          Math.abs((ny + 0.5) * invH - 0.5) < 0.25;
+        const maxTex = inCore ? 9.5 : 15.5;
+        const maxStepL = inCore ? 9.5 : 15.0;
+        const maxStepChromaSq = inCore ? 64 : 115;
+
+        if (localTexBuf[v] > maxTex || localGradBuf[v] > maxTex * 1.45) {
+          continue;
+        }
+
+        const dL = Math.abs(labLBuf[v] - uL);
+        if (dL > maxStepL) continue;
+        const dA = labABuf[v] - uA;
+        const dB = labBBuf[v] - uB;
+        if (dA * dA + dB * dB > maxStepChromaSq) continue;
+
+        handMaskBuf[v] = 1;
+        bfsQueue[tail++] = v;
+      }
+    }
+  }
+
+  let handCount = tail;
+
+  // Paso D: Si ya entró una mano desde el borde, capturar yemas de dedos periféricas (anillo exterior 16%)
+  // separadas de la palma por 1-2 px de sombra pero con piel lisa de alta confianza
+  if (handCount >= Math.max(8, total * 0.015)) {
+    let extraHead = 0;
+    let extraTail = 0;
+    const periphX = Math.round(width * 0.16);
+    const periphY = Math.round(height * 0.16);
+
+    for (let y = 1; y < height - 1; y += 1) {
+      const isPeriphY = y < periphY || y >= height - periphY;
+      const rowOff = y * width;
+      for (let x = 1; x < width - 1; x += 1) {
+        if (!isPeriphY && x >= periphX && x < width - periphX) continue;
+        const idx = rowOff + x;
+        if (
+          handMaskBuf[idx] === 0 &&
+          skinCandBuf[idx] === 2 &&
+          localTexBuf[idx] <= 10.5
+        ) {
+          handMaskBuf[idx] = 1;
+          bfsQueue[extraTail++] = idx;
+          handCount += 1;
+        }
+      }
+    }
+
+    while (extraHead < extraTail) {
+      const u = bfsQueue[extraHead++];
+      const uy = (u / width) | 0;
+      const ux = u - uy * width;
+      if (
+        ux >= periphX &&
+        ux < width - periphX &&
+        uy >= periphY &&
+        uy < height - periphY
+      ) {
+        continue;
+      }
+      const uL = labLBuf[u];
+      const uA = labABuf[u];
+      const uB = labBBuf[u];
+
+      const neighbors = [
+        ux > 0 ? u - 1 : -1,
+        ux + 1 < width ? u + 1 : -1,
+        uy > 0 ? u - width : -1,
+        uy + 1 < height ? u + width : -1,
+      ];
+      for (let k = 0; k < 4; k += 1) {
+        const v = neighbors[k];
+        if (v < 0 || handMaskBuf[v] === 1 || skinCandBuf[v] < 2) continue;
+        if (localTexBuf[v] > 11.0) continue;
+        const dL = Math.abs(labLBuf[v] - uL);
+        const dA = labABuf[v] - uA;
+        const dB = labBBuf[v] - uB;
+        if (dL <= 11 && dA * dA + dB * dB <= 75) {
+          handMaskBuf[v] = 1;
+          bfsQueue[extraTail++] = v;
+          handCount += 1;
+        }
+      }
+    }
+  }
+
+  return {
+    handCount,
+    handAreaRatio: handCount / Math.max(1, total),
+  };
+}
+
 function computeRobustBackgroundModel(width, height) {
   const bx = Math.max(2, Math.round(width * 0.08));
   const by = Math.max(2, Math.round(height * 0.08));
 
-  // 4 franjas independientes: 0=Top, 1=Bottom, 2=Left, 3=Right
+  // 4 franjas independientes: 0=Top, 1=Bottom, 2=Left, 3=Right (excluyendo píxeles de mano)
   const sumL = [0, 0, 0, 0];
   const sumA = [0, 0, 0, 0];
   const sumB = [0, 0, 0, 0];
   const cnt = [0, 0, 0, 0];
+
+  const allSumL = [0, 0, 0, 0];
+  const allSumA = [0, 0, 0, 0];
+  const allSumB = [0, 0, 0, 0];
+  const allCnt = [0, 0, 0, 0];
 
   for (let y = 0; y < height; y += 1) {
     const rowOff = y * width;
@@ -174,44 +446,80 @@ function computeRobustBackgroundModel(width, height) {
       const l = labLBuf[idx];
       const a = labABuf[idx];
       const b = labBBuf[idx];
+      const isHand = handMaskBuf[idx] === 1;
+
       if (y < by) {
-        sumL[0] += l;
-        sumA[0] += a;
-        sumB[0] += b;
-        cnt[0] += 1;
+        allSumL[0] += l;
+        allSumA[0] += a;
+        allSumB[0] += b;
+        allCnt[0] += 1;
+        if (!isHand) {
+          sumL[0] += l;
+          sumA[0] += a;
+          sumB[0] += b;
+          cnt[0] += 1;
+        }
       }
       if (y >= height - by) {
-        sumL[1] += l;
-        sumA[1] += a;
-        sumB[1] += b;
-        cnt[1] += 1;
+        allSumL[1] += l;
+        allSumA[1] += a;
+        allSumB[1] += b;
+        allCnt[1] += 1;
+        if (!isHand) {
+          sumL[1] += l;
+          sumA[1] += a;
+          sumB[1] += b;
+          cnt[1] += 1;
+        }
       }
       if (x < bx) {
-        sumL[2] += l;
-        sumA[2] += a;
-        sumB[2] += b;
-        cnt[2] += 1;
+        allSumL[2] += l;
+        allSumA[2] += a;
+        allSumB[2] += b;
+        allCnt[2] += 1;
+        if (!isHand) {
+          sumL[2] += l;
+          sumA[2] += a;
+          sumB[2] += b;
+          cnt[2] += 1;
+        }
       }
       if (x >= width - bx) {
-        sumL[3] += l;
-        sumA[3] += a;
-        sumB[3] += b;
-        cnt[3] += 1;
+        allSumL[3] += l;
+        allSumA[3] += a;
+        allSumB[3] += b;
+        allCnt[3] += 1;
+        if (!isHand) {
+          sumL[3] += l;
+          sumA[3] += a;
+          sumB[3] += b;
+          cnt[3] += 1;
+        }
       }
     }
   }
 
   const strips = [];
   for (let s = 0; s < 4; s += 1) {
-    const n = Math.max(1, cnt[s]);
-    strips.push({
-      l: sumL[s] / n,
-      a: sumA[s] / n,
-      b: sumB[s] / n,
-    });
+    if (cnt[s] >= Math.max(6, allCnt[s] * 0.2)) {
+      strips.push({
+        l: sumL[s] / cnt[s],
+        a: sumA[s] / cnt[s],
+        b: sumB[s] / cnt[s],
+        validRatio: cnt[s] / Math.max(1, allCnt[s]),
+      });
+    } else {
+      const n = Math.max(1, allCnt[s]);
+      strips.push({
+        l: allSumL[s] / n,
+        a: allSumA[s] / n,
+        b: allSumB[s] / n,
+        validRatio: 0,
+      });
+    }
   }
 
-  // Mediana por canal para ignorar una franja contaminada (ej. mano sosteniendo un borde)
+  // Mediana por canal para ignorar una franja contaminada residual
   const med = (arr) => {
     const s = [...arr].sort((p, q) => p - q);
     return (s[1] + s[2]) * 0.5;
@@ -220,14 +528,14 @@ function computeRobustBackgroundModel(width, height) {
   const medA = med(strips.map((s) => s.a));
   const medB = med(strips.map((s) => s.b));
 
-  // Descartar la única franja más alejada de la mediana y promediar las otras 3
   let outlierIdx = 0;
   let maxDist = -1;
   for (let s = 0; s < 4; s += 1) {
     const dL = strips[s].l - medL;
     const dA = strips[s].a - medA;
     const dB = strips[s].b - medB;
-    const d = 0.5 * dL * dL + 1.35 * (dA * dA + dB * dB);
+    const handPenalty = strips[s].validRatio === 0 ? 1e4 : 0;
+    const d = 0.5 * dL * dL + 1.35 * (dA * dA + dB * dB) + handPenalty;
     if (d > maxDist) {
       maxDist = d;
       outlierIdx = s;
@@ -237,22 +545,28 @@ function computeRobustBackgroundModel(width, height) {
   let bgL = 0;
   let bgA = 0;
   let bgB = 0;
+  let keptStrips = 0;
   for (let s = 0; s < 4; s += 1) {
     if (s === outlierIdx) continue;
+    if (strips[s].validRatio === 0 && keptStrips > 0) continue;
     bgL += strips[s].l;
     bgA += strips[s].a;
     bgB += strips[s].b;
+    keptStrips += 1;
   }
-  bgL /= 3;
-  bgA /= 3;
-  bgB /= 3;
+  keptStrips = Math.max(1, keptStrips);
+  bgL /= keptStrips;
+  bgA /= keptStrips;
+  bgB /= keptStrips;
 
-  // Varianza / textura natural del fondo en las 3 franjas válidas
+  // Varianza / textura natural del fondo en las franjas válidas sin mano
   let bgDevSum = 0;
   let bgDevCount = 0;
   for (let y = 0; y < height; y += 2) {
     const rowOff = y * width;
     for (let x = 0; x < width; x += 2) {
+      const idx = rowOff + x;
+      if (handMaskBuf[idx] === 1) continue;
       let belong = false;
       if (y < by && outlierIdx !== 0) belong = true;
       else if (y >= height - by && outlierIdx !== 1) belong = true;
@@ -260,7 +574,6 @@ function computeRobustBackgroundModel(width, height) {
       else if (x >= width - bx && outlierIdx !== 3) belong = true;
       if (!belong) continue;
 
-      const idx = rowOff + x;
       const dL = labLBuf[idx] - bgL;
       const dA = labABuf[idx] - bgA;
       const dB = labBBuf[idx] - bgB;
@@ -514,7 +827,7 @@ function isolateDominantComponentAndFillHoles(mask, width, height) {
 
   let filledArea = 0;
   for (let i = 0; i < total; i += 1) {
-    if (mask[i] === 0 && holeVisitedBuf[i] === 0) {
+    if (mask[i] === 0 && holeVisitedBuf[i] === 0 && handMaskBuf[i] === 0) {
       mask[i] = 1;
     }
     if (mask[i] === 1) filledArea += 1;
@@ -691,7 +1004,13 @@ function interiorAngleDeg(prev, curr, next) {
   return (Math.acos(cosA) * 180) / Math.PI;
 }
 
-function validateQuadCandidate(orderedQuad, width, height, componentArea) {
+function validateQuadCandidate(
+  orderedQuad,
+  width,
+  height,
+  componentArea,
+  minFillRatio = 0.74
+) {
   if (!orderedQuad || orderedQuad.length !== 4) return null;
   const [tl, tr, br, bl] = orderedQuad;
 
@@ -727,9 +1046,9 @@ function validateQuadCandidate(orderedQuad, width, height, componentArea) {
   const quadAreaRatio = quadArea / Math.max(1, totalArea);
   if (quadAreaRatio < 0.09 || quadAreaRatio > 0.89) return null;
 
-  // Coherencia entre área real del objeto y cuadrilátero (evita forzar cilindros/botellas redondas)
+  // Coherencia entre área real del objeto y cuadrilátero (flexible si dedos recortaron una muesca lateral)
   const fillRatio = componentArea / Math.max(1, quadArea);
-  if (fillRatio < 0.74 || fillRatio > 1.07) return null;
+  if (fillRatio < minFillRatio || fillRatio > 1.07) return null;
 
   // Ángulos internos razonables para una perspectiva real
   for (let i = 0; i < 4; i += 1) {
@@ -786,7 +1105,8 @@ function extractQuadOrOrientedBox(
   height,
   componentArea,
   minFrameRatio,
-  paddingRatio
+  paddingRatio,
+  handAreaRatio = 0
 ) {
   const total = width * height;
   const boundaryPts = [];
@@ -797,6 +1117,10 @@ function extractQuadOrOrientedBox(
   let maxY = -1;
   let sumX = 0;
   let sumY = 0;
+  let weightedSumX = 0;
+  let weightedSumY = 0;
+  let weightTotal = 0;
+  let handTouchCount = 0;
 
   for (let y = 0; y < height; y += 1) {
     const rowOff = y * width;
@@ -806,6 +1130,11 @@ function extractQuadOrOrientedBox(
 
       sumX += x;
       sumY += y;
+      const gradW = 1 + localGradBuf[idx] * 0.45;
+      weightedSumX += x * gradW;
+      weightedSumY += y * gradW;
+      weightTotal += gradW;
+
       if (x < minX) minX = x;
       if (x > maxX) maxX = x;
       if (y < minY) minY = y;
@@ -822,31 +1151,63 @@ function extractQuadOrOrientedBox(
         mask[idx + width] === 0;
       if (isEdge) {
         boundaryPts.push({ x, y });
+
+        if (handAreaRatio > 0) {
+          let nearHand = false;
+          const y0 = Math.max(0, y - 2);
+          const y1 = Math.min(height - 1, y + 2);
+          const x0 = Math.max(0, x - 2);
+          const x1 = Math.min(width - 1, x + 2);
+          for (let hy = y0; hy <= y1 && !nearHand; hy += 1) {
+            const hRow = hy * width;
+            for (let hx = x0; hx <= x1; hx += 1) {
+              if (handMaskBuf[hRow + hx] === 1) {
+                nearHand = true;
+                break;
+              }
+            }
+          }
+          if (nearHand) handTouchCount += 1;
+        }
       }
     }
   }
 
-  const cx = sumX / componentArea;
-  const cy = sumY / componentArea;
+  const handBorderOverlapRatio =
+    boundaryPts.length > 0 ? handTouchCount / boundaryPts.length : 0;
+  const useGradAnchor =
+    weightTotal > 0 && (handAreaRatio >= 0.025 || handBorderOverlapRatio >= 0.08);
 
-  // PCA 2D sobre la silueta para ángulo de inclinación y caja orientada
+  const cx = useGradAnchor
+    ? weightedSumX / weightTotal
+    : sumX / componentArea;
+  const cy = useGradAnchor
+    ? weightedSumY / weightTotal
+    : sumY / componentArea;
+
+  // PCA 2D sobre la silueta (ponderada por energía de gradientes si hay mano parcial)
   let covXX = 0;
   let covYY = 0;
   let covXY = 0;
+  let pcaWeightSum = 0;
   for (let y = minY; y <= maxY; y += 1) {
     const rowOff = y * width;
     const dy = y - cy;
     for (let x = minX; x <= maxX; x += 1) {
-      if (mask[rowOff + x] !== 1) continue;
+      const idx = rowOff + x;
+      if (mask[idx] !== 1) continue;
       const dx = x - cx;
-      covXX += dx * dx;
-      covYY += dy * dy;
-      covXY += dx * dy;
+      const w = useGradAnchor ? 1 + localGradBuf[idx] * 0.45 : 1;
+      covXX += dx * dx * w;
+      covYY += dy * dy * w;
+      covXY += dx * dy * w;
+      pcaWeightSum += w;
     }
   }
-  covXX /= componentArea;
-  covYY /= componentArea;
-  covXY /= componentArea;
+  const invPcaW = 1 / Math.max(1, pcaWeightSum);
+  covXX *= invPcaW;
+  covYY *= invPcaW;
+  covXY *= invPcaW;
 
   const trace = covXX + covYY;
   const diff = covXX - covYY;
@@ -858,7 +1219,6 @@ function extractQuadOrOrientedBox(
   // Ángulo respecto al eje más cercano (horizontal o vertical) para no rotar objetos erguidos 90°
   const majorTheta = 0.5 * Math.atan2(2 * covXY, covXX - covYY);
   let skewRad = majorTheta;
-  // Normalizar desviación angular respecto a horizontal/vertical [-45°, +45°]
   while (skewRad > Math.PI * 0.25) skewRad -= Math.PI * 0.5;
   while (skewRad < -Math.PI * 0.25) skewRad += Math.PI * 0.5;
   const skewDeg = (skewRad * 180) / Math.PI;
@@ -879,8 +1239,15 @@ function extractQuadOrOrientedBox(
     1,
     Math.max(minFrameRatio, rawW * padMult, rawH * padMult)
   );
-  const boxCx = rawBox.x + rawW * 0.5;
-  const boxCy = rawBox.y + rawH * 0.5;
+  // Si hay dedos en los laterales, anclar el centro del recorte hacia la masa de gradientes (texto/logo)
+  const geomCenterX = rawBox.x + rawW * 0.5;
+  const geomCenterY = rawBox.y + rawH * 0.5;
+  const boxCx = useGradAnchor
+    ? geomCenterX * 0.62 + cx * invW * 0.38
+    : geomCenterX;
+  const boxCy = useGradAnchor
+    ? geomCenterY * 0.62 + cy * invH * 0.38
+    : geomCenterY;
   const cropBox = {
     x: clamp(boxCx - targetSide * 0.5, 0, 1 - targetSide),
     y: clamp(boxCy - targetSide * 0.5, 0, 1 - targetSide),
@@ -893,13 +1260,14 @@ function extractQuadOrOrientedBox(
   const hullPeri = polygonPerimeter(hull);
   const hullArea = polygonArea(hull);
   const solidity = componentArea / Math.max(1, hullArea);
+  const minSolidity = handBorderOverlapRatio > 0.08 ? 0.58 : 0.68;
+  const minFillRatio = handBorderOverlapRatio > 0.08 ? 0.58 : 0.74;
 
-  if (hull.length >= 4 && hullPeri > 20 && solidity >= 0.68) {
+  if (hull.length >= 4 && hullPeri > 20 && solidity >= minSolidity) {
     const epsMultipliers = [0.02, 0.03, 0.044, 0.06];
     for (const mul of epsMultipliers) {
       let poly = approxPolyDPClosed(hull, hullPeri * mul);
 
-      // Si tiene 5 vértices porque un borde se biseló levemente, reducir al 4-gono con menor pérdida de área
       if (poly.length === 5) {
         let bestFour = null;
         let bestArea = 0;
@@ -918,7 +1286,13 @@ function extractQuadOrOrientedBox(
 
       if (poly.length === 4) {
         const ordered = orderQuadCorners(poly);
-        const valid = validateQuadCandidate(ordered, width, height, componentArea);
+        const valid = validateQuadCandidate(
+          ordered,
+          width,
+          height,
+          componentArea,
+          minFillRatio
+        );
         if (valid) {
           const expandedPx = expandQuadOutward(valid.quad, width, height, 0.04);
           return {
@@ -931,6 +1305,7 @@ function extractQuadOrOrientedBox(
             rawObjectBox: rawBox,
             skewDeg,
             areaRatio: componentArea / total,
+            handBorderOverlapRatio,
             isLowSaliency: false,
           };
         }
@@ -1003,6 +1378,7 @@ function extractQuadOrOrientedBox(
         rawObjectBox: rawBox,
         skewDeg,
         areaRatio: componentArea / total,
+        handBorderOverlapRatio,
         isLowSaliency: false,
       };
     }
@@ -1017,6 +1393,7 @@ function extractQuadOrOrientedBox(
       rawObjectBox: rawBox,
       skewDeg,
       areaRatio: componentArea / total,
+      handBorderOverlapRatio,
       isLowSaliency: true,
     };
   }
@@ -1028,6 +1405,7 @@ function extractQuadOrOrientedBox(
     rawObjectBox: rawBox,
     skewDeg,
     areaRatio: componentArea / total,
+    handBorderOverlapRatio,
     isLowSaliency: false,
   };
 }
@@ -1050,6 +1428,7 @@ export function detectProductGeometry(
 
   if (!data || width < 16 || height < 16) {
     const ones = new Uint8Array(Math.max(1, width * height)).fill(1);
+    const zeros = new Uint8Array(Math.max(1, width * height));
     return {
       method: 'guided_center',
       quadNormalized: null,
@@ -1057,9 +1436,12 @@ export function detectProductGeometry(
       rawObjectBox: { x: 0, y: 0, width: 1, height: 1 },
       skewDeg: 0,
       areaRatio: 1,
+      handAreaRatio: 0,
+      handBorderOverlapRatio: 0,
       saliencyConfidence: 0,
       isLowSaliency: true,
       mask: ones,
+      handMask: zeros,
       gridWidth: Math.max(1, width),
       gridHeight: Math.max(1, height),
     };
@@ -1088,10 +1470,13 @@ export function detectProductGeometry(
     labBBuf[i] = 200 * (fy - fz);
   }
 
-  // 2) Modelado robusto de fondo 4-bordes (descarta 1 borde contaminado por mano/etiqueta)
+  // 1b) Máscara de mano probable (YCbCr + CIELAB conectada al borde exterior y baja textura)
+  const { handAreaRatio } = computeBorderConnectedHandMask(data, width, height);
+
+  // 2) Modelado robusto de fondo 4-bordes excluyendo píxeles de mano
   const { bgL, bgA, bgB, bgSpread } = computeRobustBackgroundModel(width, height);
 
-  // 3) Puntuación de objeto combinando distancia LAB, bordes en L* y prior centrado suave
+  // 3) Puntuación de objeto combinando distancia LAB, bordes en L* y desconexión de mano
   const invW = 1 / width;
   const invH = 1 / height;
   const marginX = Math.max(1, Math.floor(width * 0.025));
@@ -1105,7 +1490,12 @@ export function detectProductGeometry(
 
     for (let x = 0; x < width; x += 1) {
       const idx = rowOff + x;
-      if (inMarginY || x < marginX || x >= width - marginX) {
+      if (
+        inMarginY ||
+        x < marginX ||
+        x >= width - marginX ||
+        handMaskBuf[idx] === 1
+      ) {
         fgRawBuf[idx] = 0;
         continue;
       }
@@ -1116,14 +1506,15 @@ export function detectProductGeometry(
       const labDist = Math.sqrt(0.32 * dL * dL + 1.38 * (dA * dA + dB * dB));
       const adjustedDist = Math.max(0, labDist - bgSpread * 0.35);
 
-      const gx = Math.abs(labLBuf[idx] - labLBuf[idx - 1]);
-      const gy = Math.abs(labLBuf[idx] - labLBuf[idx - width]);
-      const edgeMag = (gx + gy) * 1.15;
+      const edgeMag = localGradBuf[idx] * 1.15;
 
       const dx = (x + 0.5) * invW - 0.5;
       const spatialWeight = Math.exp(-0.55 * (dx * dx + dySq));
 
-      fgRawBuf[idx] = (adjustedDist * 1.35 + edgeMag * 0.45) * spatialWeight;
+      // Compresión suave sobre picos extremos (texto/código de barras) para que
+      // zonas impresas muy oscuras no eleven Otsu por encima de mitades pastel del mismo empaque.
+      const rawEnergy = (adjustedDist * 1.35 + Math.min(28, edgeMag) * 0.45) * spatialWeight;
+      fgRawBuf[idx] = rawEnergy > 62 ? 62 + (rawEnergy - 62) * 0.25 : rawEnergy;
     }
   }
 
@@ -1136,6 +1527,10 @@ export function detectProductGeometry(
     const r2 = (y + 1) * width;
     for (let x = 1; x < width - 1; x += 1) {
       const idx = r1 + x;
+      if (handMaskBuf[idx] === 1) {
+        fgSmoothBuf[idx] = 0;
+        continue;
+      }
       const val =
         (fgRawBuf[r0 + x - 1] +
           fgRawBuf[r0 + x] * 2 +
@@ -1165,9 +1560,12 @@ export function detectProductGeometry(
       rawObjectBox: { x: 0, y: 0, width: 1, height: 1 },
       skewDeg: 0,
       areaRatio: 1,
+      handAreaRatio,
+      handBorderOverlapRatio: 0,
       saliencyConfidence: 0,
       isLowSaliency: true,
       mask: maskBuf,
+      handMask: handMaskBuf,
       gridWidth: width,
       gridHeight: height,
     };
@@ -1177,8 +1575,8 @@ export function detectProductGeometry(
   const otsuThr = computeOtsuThreshold(fgSmoothBuf, total, 0, maxEnergy);
   const threshold = Math.max(
     9.5 + bgSpread * 0.45,
-    avgEnergy + contrastSpan * 0.28,
-    otsuThr * 0.85
+    avgEnergy + contrastSpan * 0.18,
+    otsuThr * 0.82
   );
 
   maskBuf.fill(0, 0, total);
@@ -1186,15 +1584,20 @@ export function detectProductGeometry(
     const rowOff = y * width;
     for (let x = 1; x < width - 1; x += 1) {
       const idx = rowOff + x;
-      if (fgSmoothBuf[idx] >= threshold) {
+      if (fgSmoothBuf[idx] >= threshold && handMaskBuf[idx] === 0) {
         maskBuf[idx] = 1;
       }
     }
   }
 
-  // Cierre morfológico 3x3 (Dilatación -> Erosión) para cerrar etiquetas/texto interno
+  // Cierre morfológico 3x3 (Dilatación -> Erosión) manteniendo desconectados los dedos
   morphDilate3x3(maskBuf, morphTmpBuf, width, height);
   morphErode3x3(morphTmpBuf, maskBuf, width, height);
+  if (handAreaRatio > 0) {
+    for (let i = 0; i < total; i += 1) {
+      if (handMaskBuf[i] === 1) maskBuf[i] = 0;
+    }
+  }
 
   // Aislar componente principal centrado y rellenar huecos interiores
   const componentArea = isolateDominantComponentAndFillHoles(
@@ -1212,9 +1615,12 @@ export function detectProductGeometry(
       rawObjectBox: { x: 0, y: 0, width: 1, height: 1 },
       skewDeg: 0,
       areaRatio: 1,
+      handAreaRatio,
+      handBorderOverlapRatio: 0,
       saliencyConfidence: 0,
       isLowSaliency: true,
       mask: maskBuf,
+      handMask: handMaskBuf,
       gridWidth: width,
       gridHeight: height,
     };
@@ -1226,14 +1632,17 @@ export function detectProductGeometry(
     height,
     componentArea,
     minFrameRatio,
-    paddingRatio
+    paddingRatio,
+    handAreaRatio
   );
   const saliencyConfidence = Math.min(1, contrastSpan / 42);
 
   return {
     ...geom,
+    handAreaRatio,
     saliencyConfidence,
     mask: maskBuf,
+    handMask: handMaskBuf,
     gridWidth: width,
     gridHeight: height,
   };
@@ -1325,15 +1734,30 @@ export function solveHomography(fromQuad, toQuad) {
   ]);
 }
 
+let warpedHandMaskBuf = new Uint8Array(PERSP_OUT_SIZE * PERSP_OUT_SIZE);
+function ensureWarpedHandMask(total) {
+  if (warpedHandMaskBuf.length < total) {
+    warpedHandMaskBuf = new Uint8Array(total);
+  }
+}
+
 /**
  * Rectifica `srcImageData` usando `srcQuadNormalized` (`[{x,y} x 4]`) hacia `dstImageData` (ej. 224x224)
  * mediante mapeo inverso (dst -> src) e interpolación bilineal subpíxel, preservando la relación de aspecto.
+ * Si se pasa `handMask`, proyecta también la máscara de dedos al espacio 224x224 (`outWarpedHandMask`).
  */
 export function warpPerspectiveImageData(
   srcImageData,
   dstImageData,
   srcQuadNormalized,
-  { marginRatio = 0.035, neutralFill = 128 } = {}
+  {
+    marginRatio = 0.035,
+    neutralFill = 128,
+    handMask = null,
+    maskWidth = 0,
+    maskHeight = 0,
+    outWarpedHandMask = null,
+  } = {}
 ) {
   const srcData = srcImageData?.data;
   const srcW = srcImageData?.width | 0;
@@ -1346,6 +1770,12 @@ export function warpPerspectiveImageData(
     return false;
   }
 
+  if (outWarpedHandMask && outWarpedHandMask.length >= dstW * dstH) {
+    outWarpedHandMask.fill(0, 0, dstW * dstH);
+  }
+  const hasHandMask =
+    Boolean(handMask) && maskWidth >= 8 && maskHeight >= 8;
+
   const orderedNorm = orderQuadCorners(srcQuadNormalized);
   const srcPx = orderedNorm.map((p) => ({
     x: p.x * (srcW - 1),
@@ -1353,8 +1783,14 @@ export function warpPerspectiveImageData(
   }));
 
   const [tl, tr, br, bl] = srcPx;
-  const avgW = 0.5 * (Math.hypot(tr.x - tl.x, tr.y - tl.y) + Math.hypot(br.x - bl.x, br.y - bl.y));
-  const avgH = 0.5 * (Math.hypot(bl.x - tl.x, bl.y - tl.y) + Math.hypot(br.x - tr.x, br.y - tr.y));
+  const avgW =
+    0.5 *
+    (Math.hypot(tr.x - tl.x, tr.y - tl.y) +
+      Math.hypot(br.x - bl.x, br.y - bl.y));
+  const avgH =
+    0.5 *
+    (Math.hypot(bl.x - tl.x, bl.y - tl.y) +
+      Math.hypot(br.x - tr.x, br.y - tr.y));
   const rawAspect = avgW / Math.max(1, avgH);
 
   // Encajar relación de aspecto dentro del lienzo cuadrado 224x224 sin deformar objetos esbeltos
@@ -1407,6 +1843,7 @@ export function warpPerspectiveImageData(
 
   for (let v = 0; v < dstH; v += 1) {
     const rowOff = v * dstW * 4;
+    const pixRowOff = v * dstW;
     const insideV = v >= vMin && v <= vMax;
 
     for (let u = 0; u < dstW; u += 1) {
@@ -1431,6 +1868,14 @@ export function warpPerspectiveImageData(
       const invD = 1 / denom;
       const sx = (h0 * u + h1 * v + h2) * invD;
       const sy = (h3 * u + h4 * v + h5) * invD;
+
+      if (hasHandMask && outWarpedHandMask && sx >= 0 && sx <= maxSrcX && sy >= 0 && sy <= maxSrcY) {
+        const mx = clamp(Math.round((sx / maxSrcX) * (maskWidth - 1)), 0, maskWidth - 1);
+        const my = clamp(Math.round((sy / maxSrcY) * (maskHeight - 1)), 0, maskHeight - 1);
+        if (handMask[my * maskWidth + mx] === 1) {
+          outWarpedHandMask[pixRowOff + u] = 1;
+        }
+      }
 
       if (sx < 0 || sx >= maxSrcX || sy < 0 || sy >= maxSrcY) {
         const cx = clamp(Math.round(sx), 0, maxSrcX);
@@ -1487,9 +1932,146 @@ export function warpPerspectiveImageData(
   return true;
 }
 
+/**
+ * Neutraliza hacia gris neutro (128) los píxeles de dedos/mano que hayan quedado dentro
+ * del recorte 224x224 para evitar que el color piel contamine el embedding o miniatura.
+ * Devuelve la fracción [0..1] de píxeles del recorte pertenecientes a mano.
+ */
+export function suppressHandPixelsInCrop(
+  cropImageData,
+  saliencyInfo,
+  { alpha = 0.86 } = {}
+) {
+  const data = cropImageData?.data;
+  const width = cropImageData?.width | 0;
+  const height = cropImageData?.height | 0;
+  if (!data || width < 4 || height < 4 || !saliencyInfo) return 0;
+
+  const total = width * height;
+  const keep = 1 - clamp(alpha, 0, 1);
+  const bias = 128 * clamp(alpha, 0, 1);
+
+  // Caso A: Máscara de mano ya proyectada por homografía 224x224
+  if (
+    saliencyInfo.warpedHandMask &&
+    saliencyInfo.warpedHandMask.length >= total
+  ) {
+    const wMask = saliencyInfo.warpedHandMask;
+    let count = 0;
+    for (let i = 0; i < total; i += 1) {
+      if (wMask[i] !== 1) continue;
+      count += 1;
+      const p = i * 4;
+      data[p] = clampByte(data[p] * keep + bias);
+      data[p + 1] = clampByte(data[p + 1] * keep + bias);
+      data[p + 2] = clampByte(data[p + 2] * keep + bias);
+    }
+    return count / total;
+  }
+
+  // Caso B: Mapeo desde cropBox en la grilla de trabajo
+  const handMask = saliencyInfo.handMask;
+  const gw = saliencyInfo.gridWidth | 0;
+  const gh = saliencyInfo.gridHeight | 0;
+  const cropBox = saliencyInfo.cropBox;
+  if (!handMask || !cropBox || gw < 4 || gh < 4) return 0;
+
+  const invW = 1 / width;
+  const invH = 1 / height;
+  let handInCrop = 0;
+
+  for (let y = 0; y < height; y += 1) {
+    const nyCrop = (y + 0.5) * invH;
+    const srcNy = cropBox.y + nyCrop * cropBox.height;
+    const gy = clamp(Math.round(srcNy * (gh - 1)), 0, gh - 1);
+    const maskRow = gy * gw;
+    const rowOff = y * width * 4;
+
+    for (let x = 0; x < width; x += 1) {
+      const nxCrop = (x + 0.5) * invW;
+      const srcNx = cropBox.x + nxCrop * cropBox.width;
+      const gx = clamp(Math.round(srcNx * (gw - 1)), 0, gw - 1);
+      if (handMask[maskRow + gx] !== 1) continue;
+
+      handInCrop += 1;
+      const p = rowOff + x * 4;
+      data[p] = clampByte(data[p] * keep + bias);
+      data[p + 1] = clampByte(data[p + 1] * keep + bias);
+      data[p + 2] = clampByte(data[p + 2] * keep + bias);
+    }
+  }
+
+  return handInCrop / total;
+}
+
 // -----------------------------------------------------------------------------
-// 4. Orquestador de navegador (<video> / <img> / <canvas> -> 224x224 rectificado)
+// 4. Overlay rojo de depuración para modo Bug y Orquestador de navegador
 // -----------------------------------------------------------------------------
+let debugHandCanvas = null;
+let debugHandCtx = null;
+let debugHandImgData = null;
+const DEBUG_HAND_SIZE = 72;
+
+export function buildHandMaskOverlayDataUrl(handMask, gridWidth, gridHeight) {
+  if (
+    typeof document === 'undefined' ||
+    !handMask ||
+    gridWidth < 8 ||
+    gridHeight < 8
+  ) {
+    return null;
+  }
+
+  if (!debugHandCanvas) {
+    debugHandCanvas = document.createElement('canvas');
+    debugHandCanvas.width = DEBUG_HAND_SIZE;
+    debugHandCanvas.height = DEBUG_HAND_SIZE;
+    debugHandCtx = debugHandCanvas.getContext('2d');
+    if (debugHandCtx) {
+      debugHandImgData = debugHandCtx.createImageData(
+        DEBUG_HAND_SIZE,
+        DEBUG_HAND_SIZE
+      );
+    }
+  }
+  if (!debugHandCtx || !debugHandImgData) return null;
+
+  const dst = debugHandImgData.data;
+  let anyHand = false;
+  for (let y = 0; y < DEBUG_HAND_SIZE; y += 1) {
+    const gy = Math.min(
+      gridHeight - 1,
+      Math.floor((y / DEBUG_HAND_SIZE) * gridHeight)
+    );
+    const gRow = gy * gridWidth;
+    const dRow = y * DEBUG_HAND_SIZE * 4;
+    for (let x = 0; x < DEBUG_HAND_SIZE; x += 1) {
+      const gx = Math.min(
+        gridWidth - 1,
+        Math.floor((x / DEBUG_HAND_SIZE) * gridWidth)
+      );
+      const p = dRow + x * 4;
+      if (handMask[gRow + gx] === 1) {
+        anyHand = true;
+        dst[p] = 239;
+        dst[p + 1] = 68;
+        dst[p + 2] = 68;
+        dst[p + 3] = 115; // Rojo semitransparente (~45%)
+      } else {
+        dst[p + 3] = 0;
+      }
+    }
+  }
+
+  if (!anyHand) return null;
+  debugHandCtx.putImageData(debugHandImgData, 0, 0);
+  try {
+    return debugHandCanvas.toDataURL('image/png');
+  } catch {
+    return null;
+  }
+}
+
 let sharedDstImageData = null;
 
 function mapRoiQuadToSourceNormalized(quad, baseSx, baseSy, baseSide, sw, sh) {
@@ -1505,7 +2087,7 @@ function mapRoiQuadToSourceNormalized(quad, baseSx, baseSy, baseSide, sw, sh) {
  */
 export function inspectLiveGeometryPreview(
   sourceEl,
-  { roiRatio = 0.74 } = {}
+  { roiRatio = 0.74, includeHandOverlay = false } = {}
 ) {
   if (!sourceEl || typeof document === 'undefined') return null;
   const sw =
@@ -1547,10 +2129,22 @@ export function inspectLiveGeometryPreview(
     PERSP_LIVE_WORK_SIZE
   );
   const geom = detectProductGeometry(workImg);
+  const handOverlayUrl =
+    includeHandOverlay && geom.handAreaRatio >= 0.004
+      ? buildHandMaskOverlayDataUrl(
+          geom.handMask,
+          geom.gridWidth,
+          geom.gridHeight
+        )
+      : null;
+
   return {
     method: geom.method,
     skewDeg: geom.skewDeg,
     areaRatio: geom.areaRatio,
+    handAreaRatio: geom.handAreaRatio || 0,
+    handBorderOverlapRatio: geom.handBorderOverlapRatio || 0,
+    handOverlayUrl,
     saliencyConfidence: geom.saliencyConfidence,
     isLowSaliency: geom.isLowSaliency,
     quadInRoi: geom.quadNormalized,
@@ -1583,6 +2177,8 @@ export function detectAndRectifyProductView(
     outCtx = null,
     roiRatio = 0.76,
     fastLiveMode = false,
+    cleanThumbHandEdges = false,
+    includeHandOverlay = false,
     minFrameRatio = DEFAULT_MIN_CROP_RATIO,
     paddingRatio = DEFAULT_CROP_PADDING_RATIO,
   } = {}
@@ -1628,13 +2224,16 @@ export function detectAndRectifyProductView(
   });
 
   const targetPair =
-    outCanvas && outCtx ? { canvas: outCanvas, ctx: outCtx } : getDefaultOutCanvasAndCtx();
+    outCanvas && outCtx
+      ? { canvas: outCanvas, ctx: outCtx }
+      : getDefaultOutCanvasAndCtx();
   if (!targetPair) return null;
   const dstCanvas = targetPair.canvas;
   const dstCtx = targetPair.ctx;
 
   let finalMethod = geom.method;
   let warpedOk = false;
+  let activeWarpedHandMask = null;
 
   if (
     (geom.method === 'quad_warp' || geom.method === 'oriented_bbox') &&
@@ -1666,11 +2265,23 @@ export function detectAndRectifyProductView(
         );
       }
 
+      if (geom.handAreaRatio > 0) {
+        ensureWarpedHandMask(dstCanvas.width * dstCanvas.height);
+        activeWarpedHandMask = warpedHandMaskBuf;
+      }
+
       warpedOk = warpPerspectiveImageData(
         capImg,
         sharedDstImageData,
         geom.quadNormalized,
-        { marginRatio: 0.035, neutralFill: 128 }
+        {
+          marginRatio: 0.035,
+          neutralFill: 128,
+          handMask: geom.handAreaRatio > 0 ? geom.handMask : null,
+          maskWidth: geom.gridWidth,
+          maskHeight: geom.gridHeight,
+          outWarpedHandMask: activeWarpedHandMask,
+        }
       );
       if (warpedOk) {
         dstCtx.putImageData(sharedDstImageData, 0, 0);
@@ -1678,6 +2289,7 @@ export function detectAndRectifyProductView(
     }
     if (!warpedOk) {
       finalMethod = geom.isLowSaliency ? 'guided_center' : 'contour_bbox';
+      activeWarpedHandMask = null;
     }
   }
 
@@ -1700,6 +2312,41 @@ export function detectAndRectifyProductView(
       dstCanvas.height
     );
   }
+
+  const saliencyPayload = {
+    cropBox: cb,
+    rawObjectBox: geom.rawObjectBox,
+    saliencyConfidence: geom.saliencyConfidence,
+    isLowSaliency: geom.isLowSaliency,
+    mask: geom.mask,
+    handMask: geom.handMask,
+    warpedHandMask: activeWarpedHandMask,
+    handAreaRatio: geom.handAreaRatio || 0,
+    handBorderOverlapRatio: geom.handBorderOverlapRatio || 0,
+    gridWidth: geom.gridWidth,
+    gridHeight: geom.gridHeight,
+  };
+
+  // En modo Aprender, atenuar suavemente residuos de dedos en el borde de la miniatura guardada
+  if (cleanThumbHandEdges && geom.handAreaRatio > 0.01) {
+    const thumbData = dstCtx.getImageData(
+      0,
+      0,
+      dstCanvas.width,
+      dstCanvas.height
+    );
+    suppressHandPixelsInCrop(thumbData, saliencyPayload, { alpha: 0.52 });
+    dstCtx.putImageData(thumbData, 0, 0);
+  }
+
+  const handOverlayUrl =
+    includeHandOverlay && geom.handAreaRatio >= 0.004
+      ? buildHandMaskOverlayDataUrl(
+          geom.handMask,
+          geom.gridWidth,
+          geom.gridHeight
+        )
+      : null;
 
   return {
     canvas: dstCanvas,
@@ -1725,16 +2372,11 @@ export function detectAndRectifyProductView(
     },
     skewDeg: geom.skewDeg,
     areaRatio: geom.areaRatio,
+    handAreaRatio: geom.handAreaRatio || 0,
+    handBorderOverlapRatio: geom.handBorderOverlapRatio || 0,
+    handOverlayUrl,
     saliencyConfidence: geom.saliencyConfidence,
     isLowSaliency: geom.isLowSaliency,
-    saliencyInfo: {
-      cropBox: cb,
-      rawObjectBox: geom.rawObjectBox,
-      saliencyConfidence: geom.saliencyConfidence,
-      isLowSaliency: geom.isLowSaliency,
-      mask: geom.mask,
-      gridWidth: geom.gridWidth,
-      gridHeight: geom.gridHeight,
-    },
+    saliencyInfo: saliencyPayload,
   };
 }

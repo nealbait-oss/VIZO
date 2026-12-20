@@ -115,6 +115,9 @@ function sanitizePerspectiveMeta(meta) {
     skew_deg: Number.isFinite(meta.skew_deg) ? Math.round(meta.skew_deg * 10) / 10 : 0,
     sharpness: Number.isFinite(meta.sharpness) ? Math.round(meta.sharpness * 10) / 10 : 0,
     avg_luma: Number.isFinite(meta.avg_luma) ? Math.round(meta.avg_luma) : 128,
+    ...(Number.isFinite(meta.hand_area)
+      ? { hand_area: Math.round(meta.hand_area * 1000) / 1000 }
+      : {}),
     clahe_applied: Boolean(meta.clahe_applied ?? true),
     ...(cleanQuad && cleanQuad.length === 4 ? { quad: cleanQuad } : {}),
     ...(cleanBox ? { box: cleanBox } : {}),
